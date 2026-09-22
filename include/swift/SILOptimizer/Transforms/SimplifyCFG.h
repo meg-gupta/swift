@@ -44,12 +44,9 @@ class SimplifyCFG {
   // WorklistMap keeps track of which slot a BB is in, allowing efficient
   // containment query, and allows efficient removal.
   llvm::SmallDenseMap<SILBasicBlock *, unsigned, 32> WorklistMap;
-  // Keep track of loop headers - we don't want to jump-thread through them.
+  // Keep track of loop headers - we only jump-thread through them if it cannot
+  // create irreducible loops.
   SmallPtrSet<SILBasicBlock *, 32> LoopHeaders;
-  // The set of cloned loop headers to avoid infinite loop peeling. Blocks in
-  // this set may or may not still be LoopHeaders.
-  // (ultimately this can be used to eliminate findLoopHeaders)
-  SmallPtrSet<SILBasicBlock *, 4> ClonedLoopHeaders;
   // The cost (~ number of copied instructions) of jump threading per basic
   // block. Used to prevent infinite jump threading loops.
   llvm::SmallDenseMap<SILBasicBlock *, int, 8> JumpThreadingCost;
@@ -123,8 +120,6 @@ private:
   void substitutedBlockPreds(SILBasicBlock *oldBlock, SILBasicBlock *newBlock) {
     if (LoopHeaders.count(oldBlock))
       LoopHeaders.insert(newBlock);
-    if (ClonedLoopHeaders.count(oldBlock))
-      ClonedLoopHeaders.insert(newBlock);
   }
 
   void clearWorklist() {
@@ -172,10 +167,7 @@ private:
     // Remove it from the map as well.
     WorklistMap.erase(It);
 
-    if (LoopHeaders.count(BB)) {
-      LoopHeaders.erase(BB);
-      ClonedLoopHeaders.erase(BB);
-    }
+    LoopHeaders.erase(BB);
   }
 
   void findLoopHeaders();
