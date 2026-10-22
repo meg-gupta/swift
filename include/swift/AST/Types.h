@@ -3649,6 +3649,10 @@ public:
   unsigned getNumParams() const { return NumParams; }
   ArrayRef<Yield> getYields() const;
   unsigned getNumYields() const { return NumYields; }
+  Yield getSingleYield() const {
+    ASSERT(getNumYields() == 1);
+    return getYields().front();
+  }
 
   GenericSignature getOptGenericSignature() const;
   
