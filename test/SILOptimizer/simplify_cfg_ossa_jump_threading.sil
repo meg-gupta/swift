@@ -318,3 +318,103 @@ bb5:
 bb6(%28 : $Bool):
   return %28 : $Bool
 }
+
+enum ThreeCases {
+  case a, b, c
+}
+
+sil @external_f : $@convention(thin) () -> ()
+
+// The latch passes .some to the switch_enum of the loop header, and bb2
+// dominates the latch. Threading clones the header into the latch, so bb1 is
+// no longer a loop header and bb2 becomes the header of a reducible loop.
+//
+// CHECK-LABEL: sil [ossa] @test_jump_thread_loop_header_backedge_into_loop :
+// CHECK:       bb1({{%[0-9]+}} : $Builtin.Int32, [[A:%[0-9]+]] : $Optional<Int32>): // Preds: bb0
+// CHECK-NEXT:    switch_enum [[A]], case #Optional.some!enumelt: bb3, case #Optional.none!enumelt: bb2
+// CHECK:       bb3([[P:%[0-9]+]] : $Int32):
+// CHECK-NEXT:    br bb4([[P]])
+// CHECK:       bb4({{%[0-9]+}} : $Int32): // Preds: bb7 bb3
+// CHECK:         [[E:%[0-9]+]] = enum $Optional<Int32>, #Optional.some!enumelt
+// CHECK-NEXT:    br bb6({{%[0-9]+}}, [[E]])
+// CHECK:       bb6({{%[0-9]+}} : $Builtin.Int32, [[A2:%[0-9]+]] : $Optional<Int32>): // Preds: bb5
+// CHECK-NEXT:    switch_enum [[A2]], case #Optional.some!enumelt: bb7, case #Optional.none!enumelt: bb8
+// CHECK:       bb7([[P2:%[0-9]+]] : $Int32):
+// CHECK-NEXT:    br bb4([[P2]])
+// CHECK-LABEL: } // end sil function 'test_jump_thread_loop_header_backedge_into_loop'
+sil [ossa] @test_jump_thread_loop_header_backedge_into_loop : $@convention(thin) (Optional<Int32>, Builtin.Int32) -> Builtin.Int32 {
+bb0(%0 : $Optional<Int32>, %1 : $Builtin.Int32):
+  specify_test "simplify_cfg_try_jump_threading @block[3].instruction[6]"
+  %2 = integer_literal $Builtin.Int32, 0
+  br bb1(%2 : $Builtin.Int32, %0 : $Optional<Int32>)
+
+bb1(%4 : $Builtin.Int32, %5 : $Optional<Int32>):
+  switch_enum %5 : $Optional<Int32>, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb4
+
+bb2(%7 : $Int32):
+  %8 = struct_extract %7 : $Int32, #Int32._value
+  %9 = builtin "cmp_eq_Int32"(%8 : $Builtin.Int32, %1 : $Builtin.Int32) : $Builtin.Int1
+  cond_br %9, bb5, bb3
+
+bb3:
+  %11 = integer_literal $Builtin.Int32, 1
+  %12 = integer_literal $Builtin.Int1, 0
+  %13 = builtin "sadd_with_overflow_Int32"(%8 : $Builtin.Int32, %11 : $Builtin.Int32, %12 : $Builtin.Int1) : $(Builtin.Int32, Builtin.Int1)
+  %14 = tuple_extract %13 : $(Builtin.Int32, Builtin.Int1), 0
+  %15 = struct $Int32 (%14 : $Builtin.Int32)
+  %16 = enum $Optional<Int32>, #Optional.some!enumelt, %15 : $Int32
+  br bb1(%14 : $Builtin.Int32, %16 : $Optional<Int32>)
+
+bb4:
+  br bb6(%4 : $Builtin.Int32)
+
+bb5:
+  br bb6(%8 : $Builtin.Int32)
+
+bb6(%20 : $Builtin.Int32):
+  return %20 : $Builtin.Int32
+}
+
+// The latch bb4 passes .b, whose destination bb5 doesn't dominate bb4.
+// Threading would make bb3 -> bb4 -> bb5 -> bb6 -> bb3 a loop with two
+// entries, bb3 and bb5.
+//
+// CHECK-LABEL: sil [ossa] @test_dont_jump_thread_loop_header_to_non_dominating_block :
+// CHECK:       switch_enum
+// CHECK:         [[B:%[0-9]+]] = enum $ThreeCases, #ThreeCases.b!enumelt
+// CHECK-NEXT:    br bb1([[B]])
+// CHECK-NOT:   switch_enum
+// CHECK-LABEL: } // end sil function 'test_dont_jump_thread_loop_header_to_non_dominating_block'
+sil [ossa] @test_dont_jump_thread_loop_header_to_non_dominating_block : $@convention(thin) (ThreeCases, Builtin.Int1) -> () {
+bb0(%0 : $ThreeCases, %1 : $Builtin.Int1):
+  specify_test "simplify_cfg_try_jump_threading @block[4].instruction[1]"
+  br bb1(%0 : $ThreeCases)
+
+bb1(%3 : $ThreeCases):
+  switch_enum %3 : $ThreeCases, case #ThreeCases.a!enumelt: bb2, case #ThreeCases.b!enumelt: bb5, case #ThreeCases.c!enumelt: bb8
+
+bb2:
+  br bb3
+
+bb3:
+  %5 = function_ref @external_f : $@convention(thin) () -> ()
+  %6 = apply %5() : $@convention(thin) () -> ()
+  br bb4
+
+bb4:
+  %8 = enum $ThreeCases, #ThreeCases.b!enumelt
+  br bb1(%8 : $ThreeCases)
+
+bb5:
+  cond_br %1, bb6, bb7
+
+bb6:
+  br bb3
+
+bb7:
+  br bb1(%0 : $ThreeCases)
+
+bb8:
+  %14 = tuple ()
+  return %14 : $()
+}

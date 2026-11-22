@@ -113,6 +113,8 @@ public:
   bool simplifyArgs(SILBasicBlock *BB);
   bool simplifySwitchEnumOnObjcClassOptional(SwitchEnumInst *SEI);
 
+  void findLoopHeaders();
+
 private:
   // Called when \p newBlock inherits the former predecessors of \p
   // oldBlock. e.g. if \p oldBlock was a loop header, then newBlock is now a
@@ -170,7 +172,6 @@ private:
     LoopHeaders.erase(BB);
   }
 
-  void findLoopHeaders();
   bool addToWorklistAfterSplittingEdges(SILBasicBlock *BB);
 };
 

@@ -1137,9 +1137,13 @@ static FunctionTest SimplifyCFGTryJumpThreading(
       auto *passToRun = cast<SILFunctionTransform>(createSimplifyCFG());
       passToRun->injectPassManager(test.getPassManager());
       passToRun->injectFunction(&function);
-      SimplifyCFG(function, *passToRun, /*VerifyAll=*/false,
-                  /*EnableJumpThread=*/false)
-          .tryJumpThreading(cast<BranchInst>(arguments.takeInstruction()));
+      SimplifyCFG simplifyCFG(function, *passToRun, /*VerifyAll=*/false,
+                              /*EnableJumpThread=*/false);
+      // As in SimplifyCFG::run, so that threading through loop headers is
+      // restricted.
+      simplifyCFG.findLoopHeaders();
+      simplifyCFG.tryJumpThreading(
+          cast<BranchInst>(arguments.takeInstruction()));
     });
 } // end namespace swift::test
 
