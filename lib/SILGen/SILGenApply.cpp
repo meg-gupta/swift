@@ -3402,6 +3402,16 @@ Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
     argExpr = fu->getSubExpr();
   }
 
+  // A noncopyable value yielded borrowed or inout by a single-yield function
+  // stays in the coroutine for the duration of the call it's passed to.
+  if (kind == StorageReferenceOperationKind::Borrow && !forceUnwrap) {
+    if (auto *apply = dyn_cast<ApplyExpr>(argExpr)) {
+      if (isNoncopyableSingleYieldAccess(apply)) {
+        return apply;
+      }
+    }
+  }
+
   // If we're consuming instead, then the load _must_ have been there.
   if (kind == StorageReferenceOperationKind::Consume && !sawLoad)
     return nullptr;
@@ -5566,6 +5576,11 @@ public:
   /// Begin the formal accesses of the arguments and begin the coroutine.
   CleanupHandle applyPreparedCoroutine(SmallVectorImpl<ManagedValue> &yields);
 
+  /// Leave the formal accesses of this call to the enclosing formal evaluation
+  /// scope, for a coroutine call that begins after this emission's own scope
+  /// would end.
+  void deferWritebackScope() { std::move(initialWritebackScope).deferPop(); }
+
   ManagedValue applyBorrowMutateAccessor();
 
   RValue apply(SGFContext C = SGFContext()) {
@@ -5626,6 +5641,8 @@ private:
   RValue applyEnumElementConstructor(SGFContext C);
 
   RValue applyNormalCall(SGFContext C);
+
+  RValue applySingleYieldCall();
 
   RValue applyFirstLevelCallee(SGFContext C);
 };
@@ -5963,7 +5980,48 @@ RValue CallEmission::applyFirstLevelCallee(SGFContext C) {
     return applyEnumElementConstructor(C);
   }
 
+  if (auto *fn = callee.getMethodName().getFuncDecl()) {
+    if (fn->isSingleYieldFunction()) {
+      return applySingleYieldCall();
+    }
+  }
+
   return applyNormalCall(C);
+}
+
+/// Call a single-yield function for its yielded value: begin the coroutine,
+/// copy a borrowed value or move an owned one out of it, and resume it.
+RValue CallEmission::applySingleYieldCall() {
+  auto loc = callSite->Loc;
+  CanAnyFunctionType formalType = callee.getSubstFormalType();
+  if (selfArg.has_value()) {
+    formalType = cast<AnyFunctionType>(formalType.getResult());
+  }
+  auto yield = formalType->getYields().front();
+
+  SmallVector<ManagedValue, 1> yields;
+  auto endApply = applyCoroutine(yields);
+  assert(yields.size() == 1);
+  ManagedValue value = yields[0];
+
+  if (!yield.getFlags().isOwned()) {
+    // A borrowed value can't outlive the coroutine, so copy it.
+    value = value.copy(SGF, loc);
+  } else if (value.getType().isAddress()) {
+    // An owned value yielded @in is in the coroutine's storage, so move it
+    // out before the coroutine resumes.
+    auto &lowering = SGF.getTypeLowering(value.getType());
+    if (lowering.isLoadable()) {
+      value = SGF.B.createLoadTake(loc, value);
+    } else {
+      auto temporary = SGF.emitTemporary(loc, lowering);
+      value.forwardInto(SGF, loc, temporary.get());
+      value = temporary->getManagedAddress();
+    }
+  }
+
+  SGF.Cleanups.popAndEmitCleanup(endApply, CleanupLocation(loc), NotForUnwind);
+  return RValue(SGF, loc, yield.getType()->getCanonicalType(), value);
 }
 
 RValue CallEmission::applyNormalCall(SGFContext C) {
@@ -8550,6 +8608,34 @@ SILGenFunction::emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
   auto endApplyHandle = emission.applyCoroutine(yields);
 
   return endApplyHandle;
+}
+
+BeginSingleYieldCall SILGenFunction::prepareSingleYieldCall(ApplyExpr *e) {
+  CallEmission emission = CallEmission::forApplyExpr(*this, e);
+  // The formal accesses end when the enclosing formal evaluation scope does,
+  // at the l-value's writeback.
+  emission.deferWritebackScope();
+  emission.prepareCoroutine();
+  return [emission = std::move(emission)](
+             SmallVectorImpl<ManagedValue> &yields) mutable {
+    return emission.applyPreparedCoroutine(yields);
+  };
+}
+
+bool SILGenFunction::isSingleYieldCall(ApplyExpr *e) {
+  auto *fn = dyn_cast_or_null<FuncDecl>(
+      e->getCalledValue(/*skipFunctionConversions=*/true));
+  return isa<CallExpr>(e) && fn && fn->isSingleYieldFunction();
+}
+
+bool SILGenFunction::isNoncopyableSingleYieldAccess(ApplyExpr *e) {
+  if (!isSingleYieldCall(e) ||
+      !e->getType()->getRValueType()->isNoncopyable()) {
+    return false;
+  }
+  auto *fn =
+      cast<FuncDecl>(e->getCalledValue(/*skipFunctionConversions=*/true));
+  return !fn->getSingleYieldType().getFlags().isOwned();
 }
 
 ManagedValue SILGenFunction::emitBorrowMutateAccessor(
