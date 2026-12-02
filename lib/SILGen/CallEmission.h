@@ -1291,6 +1291,15 @@ public:
   /// accesses for applyPreparedCoroutine.
   void prepareCoroutine();
 
+  /// The original and substituted types of a single-yield call's yield.
+  AbstractionPattern getOrigSingleYieldType() const;
+  CanType getSubstSingleYieldType() const;
+
+  /// Leave the formal accesses of this call to the enclosing formal evaluation
+  /// scope, for a coroutine call that begins after this emission's own scope
+  /// would end.
+  void deferWritebackScope() { std::move(initialWritebackScope).deferPop(); }
+
   ManagedValue applyBorrowMutateAccessor();
 
   RValue apply(SGFContext C = SGFContext()) {
