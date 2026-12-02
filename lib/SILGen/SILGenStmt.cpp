@@ -776,6 +776,18 @@ bool SILGenFunction::emitBorrowOrMutateAccessorResult(
 
   auto *baseExpr = lookThroughProjections(storageRefResult.getStorageRef());
 
+  // A single-yield call's coroutine ends with the return statement, so the
+  // value it yields can't be returned, even from an unsafe accessor.
+  if (auto *apply = dyn_cast<ApplyExpr>(baseExpr)) {
+    if (StorageRefResult::isNoncopyableBorrowOrInoutSingleYieldCall(apply)) {
+      diagnose(getASTContext(), ret->getStartLoc(),
+               diag::invalid_borrow_accessor_return, accessorName);
+      diagnose(getASTContext(), ret->getStartLoc(),
+               diag::borrow_accessor_not_a_projection_note, accessorName);
+      return true;
+    }
+  }
+
   FormalEvaluationScope scope(*this);
   LValueOptions options;
 

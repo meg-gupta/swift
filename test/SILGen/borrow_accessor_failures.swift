@@ -1,5 +1,7 @@
-// RUN: %target-swift-frontend -emit-silgen-ossa -o /dev/null -sil-verify-all -enable-sil-opaque-values %s -sil-verify-none -verify
-// RUN:%target-swift-frontend -emit-silgen %s -sil-verify-none -verify
+// RUN: %target-swift-frontend -emit-silgen-ossa -o /dev/null -sil-verify-all -enable-sil-opaque-values %s -sil-verify-none -verify -enable-experimental-feature SingleYieldFunctions
+// RUN:%target-swift-frontend -emit-silgen %s -sil-verify-none -verify -enable-experimental-feature SingleYieldFunctions
+
+// REQUIRES: swift_feature_SingleYieldFunctions
 
 
 public class Klass {
@@ -350,3 +352,42 @@ class KlassWrapper {
   }
 }
 
+struct YieldedInner: ~Copyable {
+  var x = 0
+}
+
+struct YieldedValue: ~Copyable {
+  var inner = YieldedInner()
+}
+
+struct YieldingStore: ~Copyable {
+  var value = YieldedValue()
+
+  borrowing func borrowValue() -> yield borrow YieldedValue {
+    yield value
+  }
+}
+
+struct SingleYieldCallResults: ~Copyable {
+  var store = YieldingStore()
+
+  var value: YieldedValue {
+    borrow {
+      return store.borrowValue() // expected-error{{invalid return value from a borrow accessor}} // expected-note{{borrow accessors can return stored properties, computed properties with borrow accessors or global 'let' declarations}}
+    }
+  }
+
+  var unsafeValue: YieldedValue {
+    @_unsafeSelfDependentResult
+    borrow {
+      return store.borrowValue() // expected-error{{invalid return value from a borrow accessor}} // expected-note{{borrow accessors can return stored properties, computed properties with borrow accessors or global 'let' declarations}}
+    }
+  }
+
+  var unsafeInner: YieldedInner {
+    @_unsafeSelfDependentResult
+    borrow {
+      return store.borrowValue().inner // expected-error{{invalid return value from a borrow accessor}} // expected-note{{borrow accessors can return stored properties, computed properties with borrow accessors or global 'let' declarations}}
+    }
+  }
+}

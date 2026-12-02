@@ -3449,6 +3449,18 @@ Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
   if (!result)
     return nullptr;
 
+  // A noncopyable value yielded borrowed or inout by a single-yield function
+  // stays in the coroutine for the duration of the call it's passed to.
+  if (auto *apply = dyn_cast<ApplyExpr>(result.getStorageRef())) {
+    if (kind == StorageReferenceOperationKind::Borrow &&
+        StorageRefResult::isNoncopyableBorrowOrInoutSingleYieldCall(apply)) {
+      if (forceUnwrap) {
+        return forceUnwrap;
+      }
+      return result.getTransitiveRoot();
+    }
+  }
+
   // We want to perform a borrow/consume if the first piece of storage being
   // referenced is a move-only type.
 
@@ -5562,6 +5574,11 @@ public:
   /// Evaluate the arguments of a coroutine call, but leave their formal
   /// accesses for applyCoroutine.
   void prepareCoroutine();
+
+  /// Leave the formal accesses of this call to the enclosing formal evaluation
+  /// scope, for a coroutine call that begins after this emission's own scope
+  /// would end.
+  void deferWritebackScope() { std::move(initialWritebackScope).deferPop(); }
 
   ManagedValue applyBorrowMutateAccessor();
 
@@ -8587,6 +8604,23 @@ SILGenFunction::emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
   auto endApplyHandle = emission.applyCoroutine(yields);
 
   return endApplyHandle;
+}
+
+BeginSingleYieldCall SILGenFunction::prepareSingleYieldCall(ApplyExpr *e) {
+  CallEmission emission = CallEmission::forApplyExpr(*this, e);
+  // The formal accesses end when the enclosing formal evaluation scope does,
+  // at the l-value's writeback.
+  emission.deferWritebackScope();
+  emission.prepareCoroutine();
+  return [emission = std::move(emission)](
+             SmallVectorImpl<ManagedValue> &yields) mutable {
+    return emission.applyCoroutine(yields);
+  };
+}
+
+bool SILGenFunction::isSingleYieldCall(ApplyExpr *e) {
+  auto fnType = e->getFn()->getType()->getAs<AnyFunctionType>();
+  return fnType && fnType->isCoroutine();
 }
 
 ManagedValue SILGenFunction::emitBorrowMutateAccessor(
