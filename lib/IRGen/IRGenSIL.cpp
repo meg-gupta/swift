@@ -515,7 +515,8 @@ public:
     setLoweredValue(v, LoweredValue::forSingletonExplosion(value));
   }
 
-  void setCorrespondingLoweredValues(SILInstructionResultArray results,
+  template <typename ValueRange>
+  void setCorrespondingLoweredValues(ValueRange results,
                                      Explosion &allValues) {
     for (SILValue result : results) {
       auto resultType = result->getType();
@@ -1304,6 +1305,7 @@ public:
 
   void visitApplyInst(ApplyInst *i);
   void visitTryApplyInst(TryApplyInst *i);
+  void visitTryBeginApplyInst(TryBeginApplyInst *i);
   void visitFullApplySite(FullApplySite i);
   void visitPartialApplyInst(PartialApplyInst *i);
   void visitBuiltinInst(BuiltinInst *i);
@@ -1596,10 +1598,6 @@ public:
   void visitIndexRawPointerInst(IndexRawPointerInst *i);
 
   void visitBeginApplyInst(BeginApplyInst *i);
-  void visitTryBeginApplyInst(TryBeginApplyInst *i) {
-    // TODO: Emit try_begin_apply.
-    llvm_unreachable("try_begin_apply is not supported in IRGen yet");
-  }
   void visitEndApplyInst(EndApplyInst *i);
   void visitAbortApplyInst(AbortApplyInst *i);
   void visitEndApply(CoroutineApplySite i, EndApplyInst *ei = nullptr);
@@ -2134,6 +2132,17 @@ static void emitPHINodesForType(IRGenSILFunction &IGF, SILType type,
   }
 }
 
+/// The normal block of a try_begin_apply has no phis: visitFullApplySite binds
+/// its arguments directly.
+static bool isTryBeginApplyNormalDest(SILBasicBlock *bb) {
+  auto *predBB = bb->getSinglePredecessorBlock();
+  if (!predBB) {
+    return false;
+  }
+  auto *tbai = dyn_cast<TryBeginApplyInst>(predBB->getTerminator());
+  return tbai && tbai->getNormalBB() == bb;
+}
+
 /// Returns true if \p bb is a case destination of a switch_enum which is its
 /// only predecessor. The switch_enum binds the payload argument of such a block
 /// directly, so it needs neither phi nodes nor a waypoint block.
@@ -2154,7 +2163,7 @@ emitPHINodesForBBArgs(IRGenSILFunction &IGF,
                       SILBasicBlock *silBB,
                       llvm::BasicBlock *llBB) {
   PHINodeVector phis;
-  if (isSingleSwitchEnumCaseDest(silBB)) {
+  if (isSingleSwitchEnumCaseDest(silBB) || isTryBeginApplyNormalDest(silBB)) {
     return phis;
   }
 
@@ -4221,6 +4230,10 @@ void IRGenSILFunction::visitTryApplyInst(swift::TryApplyInst *i) {
   visitFullApplySite(i);
 }
 
+void IRGenSILFunction::visitTryBeginApplyInst(swift::TryBeginApplyInst *i) {
+  visitFullApplySite(i);
+}
+
 void IRGenSILFunction::visitFullApplySite(FullApplySite site) {
   auto origCalleeType = site.getOrigCalleeType();
   auto substCalleeType = site.getSubstCalleeType();
@@ -4387,7 +4400,13 @@ void IRGenSILFunction::visitFullApplySite(FullApplySite site) {
   SILInstruction *i = site.getInstruction();
 
   Explosion result;
-  emission->emitToExplosion(result, false);
+  llvm::BasicBlock *normalBB = nullptr;
+  if (auto *tryBeginApply = dyn_cast<TryBeginApplyInst>(i)) {
+    // If the ramp throws, the continuation is null and the yields are
+    // undefined, so read them only on the normal edge.
+    normalBB = getLoweredBB(tryBeginApply->getNormalBB()).bb;
+  }
+  emission->emitToExplosion(result, false, normalBB);
 
   // We might have set forwardable arguments. Clear it for the next round.
   clearForwardableArguments();
@@ -4414,7 +4433,7 @@ void IRGenSILFunction::visitFullApplySite(FullApplySite site) {
 
     emission->end();
   } else {
-    auto tryApplyInst = cast<TryApplyInst>(i);
+    auto tryApplyInst = cast<TryApplyInstBase>(i);
 
     // Load the error value.
     SILFunctionConventions substConv(substCalleeType, IGM.silConv);
@@ -4465,10 +4484,30 @@ void IRGenSILFunction::visitFullApplySite(FullApplySite site) {
                          normalDest.bb,
                          Weights);
 
-    // Set up the PHI nodes on the normal edge.
-    unsigned firstIndex = 0;
-    addIncomingExplosionToPHINodes(*this, normalDest, firstIndex, result);
-    assert(firstIndex == normalDest.phis.size());
+    if (auto *tryBeginApply = dyn_cast<TryBeginApplyInst>(i)) {
+      // The normal block has no phis: bind its arguments directly.
+      auto continuation = result.claimNext();
+      setLoweredCoroutine(
+          tryBeginApply->getTokenArgument(),
+          {*coroImpl, continuation, emission->claimTemporaries()});
+      setCorrespondingLoweredValues(tryBeginApply->getYieldedValues(), result);
+
+      // IRGen for the error block: the ramp threw, so the coroutine has
+      // already ended, and the callee allocation's dealloc_stack is only on
+      // the normal path. Free the frame here.
+      auto *callBB = Builder.GetInsertBlock();
+      Builder.SetInsertPoint(errorDest.bb);
+      const auto &coroutine =
+          getLoweredCoroutine(tryBeginApply->getTokenArgument());
+      emitDeallocYieldOnce2CoroutineFrame(*this,
+                                          coroutine.getCalleeAllocatedFrame());
+      Builder.SetInsertPoint(callBB);
+    } else {
+      // Set up the PHI nodes on the normal edge.
+      unsigned firstIndex = 0;
+      addIncomingExplosionToPHINodes(*this, normalDest, firstIndex, result);
+      assert(firstIndex == normalDest.phis.size());
+    }
 
     // Set up the PHI nodes on the error edge.
     if (!typedErrorLoadBB) {
@@ -5003,6 +5042,11 @@ static bool canPeepholeLoadToReturn(IRGenModule &IGM, swift::ReturnInst *r) {
     for (auto it = ++load->getIterator(), e = r->getIterator(); it != e; ++it) {
         if (it->mayHaveSideEffects()) {
             if (auto *dealloc = dyn_cast<DeallocStackInst>(&*it)) {
+                // Freeing a callee-allocated coroutine frame doesn't affect
+                // the loaded stack location.
+                if (dealloc->getOperand()->getType().is<SILTokenType>()) {
+                    continue;
+                }
                 auto &ti = IGM.getTypeInfo(
                                            dealloc->getOperand()->getType().getObjectType());
                 if (!ti.isLoadable())
@@ -5040,6 +5084,28 @@ void IRGenSILFunction::visitThrowInst(swift::ThrowInst *i) {
   SILFunctionConventions conv(CurSILFn->getLoweredFunctionType(),
                               IGM.silConv);
   assert(!conv.hasIndirectSILErrorResults());
+
+  // A coroutine throws only from its ramp, before it yields. Store the error,
+  // end the coroutine as unwinding, and return a null continuation from the
+  // ramp.
+  if (isCoroutine() && !isAsync()) {
+    ASSERT(!conv.isTypedError() && "typed throws in a coroutine");
+    Explosion errorResult = getLoweredExplosion(i->getOperand());
+    Builder.CreateStore(errorResult.claimNext(), getCallerErrorResultSlot());
+    Builder.CreateIntrinsicCall(
+        llvm::Intrinsic::coro_end,
+        {getCoroutineHandle(), Builder.getTrue(),
+         llvm::ConstantTokenNone::get(Builder.getContext())});
+    auto *retTy = CurFn->getReturnType();
+    auto *nullContinuation = llvm::ConstantPointerNull::get(IGM.PtrTy);
+    if (isa<llvm::StructType>(retTy)) {
+      Builder.CreateRet(Builder.CreateInsertValue(
+          llvm::PoisonValue::get(retTy), nullContinuation, 0));
+    } else {
+      Builder.CreateRet(nullContinuation);
+    }
+    return;
+  }
 
   if (!isAsync()) {
     auto fnTy = CurFn->getFunctionType();
@@ -7325,14 +7391,14 @@ void IRGenSILFunction::visitDeallocStackInst(swift::DeallocStackInst *i) {
     }
     return;
   }
-  if (isaResultOf<BeginApplyInst>(i->getOperand())) {
-    auto *mvi = getAsResultOf<BeginApplyInst>(i->getOperand());
-    auto *bai = cast<BeginApplyInst>(mvi->getParent());
-    // FIXME: [non_nested]
-    const auto &coroutine = getLoweredCoroutine(bai->getTokenResult());
-    emitDeallocYieldOnce2CoroutineFrame(*this,
-                                        coroutine.getCalleeAllocatedFrame());
-    return;
+  if (auto *defInst = i->getOperand()->getDefiningInstructionOrTerminator()) {
+    if (auto coroutineApply = CoroutineApplySite::isa(defInst)) {
+      // FIXME: [non_nested]
+      const auto &coroutine = getLoweredCoroutine(coroutineApply.getToken());
+      emitDeallocYieldOnce2CoroutineFrame(*this,
+                                          coroutine.getCalleeAllocatedFrame());
+      return;
+    }
   }
 
   auto *asi = cast<AllocStackInst>(i->getOperand());

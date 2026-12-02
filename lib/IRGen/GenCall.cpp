@@ -4084,10 +4084,16 @@ static void emitCastToSubstSchema(IRGenFunction &IGF, Explosion &in,
   }
 }
 
-void CallEmission::emitYieldsToExplosion(Explosion &out) {
+void CallEmission::emitYieldsToExplosion(Explosion &out,
+                                         llvm::BasicBlock *normalDest) {
   assert(state == State::Emitting);
   // Emit the call site.
   auto call = emitCallSite();
+
+  std::optional<IRBuilder::SavedInsertionPointRAII> normalDestIP;
+  if (normalDest) {
+    normalDestIP.emplace(IGF.Builder, normalDest);
+  }
 
   // Pull the raw return values out.
   Explosion rawReturnValues;
@@ -4169,15 +4175,17 @@ void CallEmission::emitAddressResultToExplosion(Explosion &out) {
 }
 
 /// Emit the result of this call to an explosion.
-void CallEmission::emitToExplosion(Explosion &out, bool isOutlined) {
+void CallEmission::emitToExplosion(Explosion &out, bool isOutlined,
+                                   llvm::BasicBlock *normalDest) {
   assert(state == State::Emitting);
   assert(LastArgWritten <= 1);
+  ASSERT(!normalDest || IsCoroutine);
 
   // For coroutine calls, we need to collect the yields, not the results;
   // this looks very different.
   if (IsCoroutine) {
     assert(LastArgWritten == 0 && "coroutine with indirect result?");
-    emitYieldsToExplosion(out);
+    emitYieldsToExplosion(out, normalDest);
     return;
   }
 

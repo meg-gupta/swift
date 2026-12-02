@@ -1,0 +1,79 @@
+// RUN: %target-swift-frontend -emit-irgen %s | %FileCheck %s
+
+// REQUIRES: CPU=arm64 || CPU=arm64e || CPU=x86_64
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+sil @use : $@convention(thin) (Int) -> ()
+
+// The ramp throws by storing the error, ending the coroutine as unwinding, and
+// returning a null continuation.
+// CHECK-LABEL: define swiftcc { ptr, i64 } @throw_before_yield(
+// CHECK-SAME:      ptr noalias swifterror {{.*}}[[ERROR_SLOT:%[0-9]+]])
+// CHECK:         [[HANDLE:%[0-9]+]] = call ptr @llvm.coro.begin(
+// CHECK-NEXT:    br i1 {{%[0-9]+}}, label %[[THROW:[0-9]+]], label %[[YIELD:[0-9]+]]
+// CHECK:       [[THROW]]:
+// CHECK-NEXT:    store ptr {{%[0-9]+}}, ptr [[ERROR_SLOT]]
+// CHECK-NEXT:    call void @llvm.coro.end(ptr [[HANDLE]], i1 true, token none)
+// CHECK-NEXT:    ret { ptr, i64 } { ptr null, i64 poison }
+// CHECK:       [[YIELD]]:
+// CHECK-NEXT:    call void @swift_errorRelease(
+// CHECK-NEXT:    call ptr (...) @llvm.coro.suspend.retcon.p0(i64
+// CHECK-LABEL: {{^}}}
+sil @throw_before_yield : $@yield_once_2 @convention(thin) (Builtin.Int1, @owned any Error, Int) -> (@yields Int, @error any Error) {
+bb0(%0 : $Builtin.Int1, %1 : $any Error, %2 : $Int):
+  cond_br %0, bb1, bb2
+
+bb1:
+  throw %1 : $any Error
+
+bb2:
+  release_value %1 : $any Error
+  yield %2 : $Int, resume bb3, unwind bb4
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+
+bb4:
+  unwind
+}
+
+// The caller checks the error slot right after the ramp. Only the normal edge
+// reads the continuation and the yields.
+// CHECK-LABEL: define swiftcc void @call_throw_before_yield(
+// CHECK-SAME:      ptr noalias swifterror {{.*}}[[ERROR_SLOT:%[0-9]+]])
+// CHECK:         [[FRAME:%.*]] = alloca i8, i64 {{%[0-9]+}}
+// CHECK:         [[RAMP:%[0-9]+]] = call swiftcc { ptr, i64 } {{%[0-9]+}}(ptr noalias [[FRAME]], {{.*}}, ptr noalias swifterror {{.*}}[[ERROR_SLOT]])
+// CHECK-NEXT:    [[ERROR:%[0-9]+]] = load ptr, ptr [[ERROR_SLOT]]
+// CHECK-NEXT:    [[THREW:%[0-9]+]] = icmp ne ptr [[ERROR]], null
+// CHECK-NEXT:    ptrtoint ptr [[ERROR]]
+// CHECK-NEXT:    br i1 [[THREW]], label %[[ERROR_BB:[0-9]+]], label %[[NORMAL_BB:[0-9]+]]
+// CHECK:       [[NORMAL_BB]]:
+// CHECK-NEXT:    [[CONTINUATION:%[0-9]+]] = extractvalue { ptr, i64 } [[RAMP]], 0
+// CHECK-NEXT:    [[VALUE:%[0-9]+]] = extractvalue { ptr, i64 } [[RAMP]], 1
+// CHECK:         call swiftcc void @use(i64 [[VALUE]])
+// CHECK-NEXT:    call swiftcc void [[CONTINUATION]](ptr noalias [[FRAME]],
+// CHECK:       [[ERROR_BB]]:
+// CHECK-NEXT:    phi ptr [ [[ERROR]], %entry ]
+// CHECK-NEXT:    store ptr null, ptr [[ERROR_SLOT]]
+// CHECK-LABEL: {{^}}}
+sil @call_throw_before_yield : $@convention(thin) (Builtin.Int1, @owned any Error, Int) -> @error any Error {
+bb0(%0 : $Builtin.Int1, %1 : $any Error, %2 : $Int):
+  %coro = function_ref @throw_before_yield : $@yield_once_2 @convention(thin) (Builtin.Int1, @owned any Error, Int) -> (@yields Int, @error any Error)
+  try_begin_apply %coro(%0, %1, %2) : $@yield_once_2 @convention(thin) (Builtin.Int1, @owned any Error, Int) -> (@yields Int, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Int, %token : $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  %use = function_ref @use : $@convention(thin) (Int) -> ()
+  %u = apply %use(%yield) : $@convention(thin) (Int) -> ()
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : $any Error):
+  throw %error : $any Error
+}

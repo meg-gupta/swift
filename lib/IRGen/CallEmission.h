@@ -102,7 +102,7 @@ protected:
   void emitToUnmappedExplosion(Explosion &out);
   virtual void emitCallToUnmappedExplosion(llvm::CallBase *call,
                                            Explosion &out) = 0;
-  void emitYieldsToExplosion(Explosion &out);
+  void emitYieldsToExplosion(Explosion &out, llvm::BasicBlock *normalDest);
   void emitAddressResultToExplosion(Explosion &out);
   void setKeyPathAccessorArguments(Explosion &in, bool isOutlined,
                                    Explosion &out);
@@ -162,7 +162,10 @@ public:
 
   void emitToMemory(Address addr, const LoadableTypeInfo &substResultTI,
                     bool isOutlined);
-  void emitToExplosion(Explosion &out, bool isOutlined);
+  /// If a coroutine's ramp can throw, \p normalDest is the block the caller
+  /// branches to when it doesn't; the yields are read there.
+  void emitToExplosion(Explosion &out, bool isOutlined,
+                       llvm::BasicBlock *normalDest = nullptr);
 
   llvm::CallBase *emitCoroutineAsOrdinaryFunction() {
     assert(IsCoroutine);
