@@ -2118,6 +2118,13 @@ public:
                                    AccessStrategy strategy,
                                    ArgumentList *argList);
 
+  /// Like `prepareIndices`, but inout arguments and borrows and consumes of
+  /// storage are only formally evaluated. Their accesses begin when the one
+  /// call that claims the arguments emits them.
+  PreparedArguments prepareArgumentsForSingleCall(SILLocation loc,
+                                                  CanFunctionType substFnType,
+                                                  ArgumentList *argList);
+
   ArgumentSource prepareAccessorBaseArg(SILLocation loc, ManagedValue base,
                                         CanType baseFormalType,
                                         SILDeclRef accessor);
@@ -2189,6 +2196,9 @@ public:
                                       PreparedArguments &&optionalSubscripts,
                                       SmallVectorImpl<ManagedValue> &yields,
                                       bool isOnSelfParameter);
+
+  /// Whether \p e is a call to a single-yield function.
+  bool isSingleYieldCall(ApplyExpr *e);
 
   ManagedValue emitBorrowMutateAccessor(SILLocation loc, SILDeclRef accessor,
                                         SubstitutionMap substitutions,

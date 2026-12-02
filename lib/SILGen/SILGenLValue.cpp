@@ -26,6 +26,7 @@
 #include "SILGen.h"
 #include "SILGenFunction.h"
 #include "Scope.h"
+#include "StorageRefResult.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsCommon.h"
@@ -2459,6 +2460,65 @@ namespace {
       printBase(OS, indent, "CoroutineAccessorComponent");
     }
   };
+
+  /// A physical component which calls a single-yield function and projects
+  /// the value it yields. Like a coroutine accessor, `self` is its base and
+  /// the arguments are evaluated when the l-value is formed.
+  class CoroutineFunctionCallComponent : public PhysicalPathComponent {
+    SILDeclRef Function;
+    SubstitutionMap Substitutions;
+    CanType BaseFormalType;
+    bool IsSuper;
+    bool IsOnSelfParameter;
+    PreparedArguments Args;
+
+  public:
+    CoroutineFunctionCallComponent(SILDeclRef function,
+                                   SubstitutionMap substitutions,
+                                   CanType baseFormalType, bool isSuper,
+                                   bool isOnSelfParameter,
+                                   LValueTypeData typeData,
+                                   PreparedArguments &&args)
+        : PhysicalPathComponent(typeData, CoroutineFunctionCallKind),
+          Function(function), Substitutions(substitutions),
+          BaseFormalType(baseFormalType), IsSuper(isSuper),
+          IsOnSelfParameter(isOnSelfParameter), Args(std::move(args)) {}
+
+    ManagedValue project(SILGenFunction &SGF, SILLocation loc,
+                         ManagedValue base) && override {
+      ASSERT(SGF.isInFormalEvaluationScope() &&
+             "calling a single-yield function without a writeback scope");
+
+      ArgumentSource self;
+      if (base) {
+        auto selfParam = SGF.SGM.Types.getConstantSelfParameter(
+            SGF.getTypeExpansionContext(), Function);
+        if (selfParam.isConsumedInCaller() && base.isPlusOne(SGF) &&
+            base.getType().isMoveOnly()) {
+          self = SGF.prepareAccessorBaseArg(loc, base, BaseFormalType,
+                                            Function);
+        } else {
+          self = SGF.prepareAccessorBaseArgForFormalAccess(
+              loc, base, BaseFormalType, Function);
+        }
+      }
+
+      SmallVector<ManagedValue, 1> yields;
+      auto endApplyHandle = SGF.emitCoroutineAccessor(
+          loc, Function, Substitutions, std::move(self), IsSuper,
+          /*isDirectAccessorUse*/ false, std::move(Args), yields,
+          IsOnSelfParameter);
+      pushEndApplyWriteback(SGF, loc, endApplyHandle, getTypeData(), base);
+
+      ASSERT(yields.size() == 1);
+      return projectYieldedValue(SGF, loc, yields[0], getAccessKind(),
+                                 getTypeOfRValue());
+    }
+
+    void dump(raw_ostream &OS, unsigned indent) const override {
+      OS.indent(indent) << "CoroutineFunctionCallComponent\n";
+    }
+  };
 }
 
 namespace {
@@ -3505,6 +3565,15 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
     return visitRecInOut(*this, e, accessKind, options, orig);
   }
   
+  // A call that yields a noncopyable value borrowed or inout is the root of
+  // the l-value. The value can't be copied out, so the coroutine stays
+  // suspended until the access ends.
+  if (auto *apply = dyn_cast<ApplyExpr>(e)) {
+    if (StorageRefResult::isNoncopyableBorrowOrInoutSingleYieldCall(apply)) {
+      return visitApplyExpr(apply, accessKind, options);
+    }
+  }
+
   // If the component wants an addressable base, see whether we can provide
   // one.
   if (options.TryAddressable) {
@@ -3554,8 +3623,52 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
   return lv;
 }
 
+static SGFAccessKind getBaseAccessKindForAccessor(SILGenModule &SGM,
+                                                  FuncDecl *accessor,
+                                                  CanType baseFormalType,
+                                                  bool forBorrowExpr);
+
 LValue SILGenLValue::visitApplyExpr(ApplyExpr *e, SGFAccessKind accessKind,
                                     LValueOptions options) {
+  // As for a coroutine accessor, a single-yield call's `self` is the base of
+  // its component, and its arguments are evaluated now, as for subscript
+  // indices. Their formal accesses begin with the call.
+  if (SGF.isSingleYieldCall(e)) {
+    auto *fnExpr = e->getFn()->getSemanticsProvidingExpr();
+    auto *selfApply = dyn_cast<SelfApplyExpr>(fnExpr);
+    if (selfApply) {
+      fnExpr = selfApply->getFn()->getSemanticsProvidingExpr();
+    }
+    auto callee = cast<DeclRefExpr>(fnExpr)->getDeclRef();
+    auto *fn = cast<FuncDecl>(callee.getDecl());
+
+    LValue lv;
+    CanType baseFormalType;
+    bool isSuper = false;
+    bool isOnSelfParameter = false;
+    if (selfApply) {
+      Expr *base = selfApply->getBase();
+      baseFormalType = getBaseFormalType(base);
+      isSuper = base->isSuperExpr();
+      auto *currentFn =
+          dyn_cast_or_null<AbstractFunctionDecl>(SGF.FunctionDC->getAsDecl());
+      isOnSelfParameter = currentFn && base->isSelfExprOf(currentFn, false);
+      lv = visitRec(base,
+                    getBaseAccessKindForAccessor(SGF.SGM, fn, baseFormalType,
+                                                 /*for borrow*/ false),
+                    options.forComputedBaseLValue());
+    }
+
+    auto fnType = cast<FunctionType>(e->getFn()->getType()->getCanonicalType());
+    auto args = SGF.prepareArgumentsForSingleCall(e, fnType, e->getArgs());
+
+    lv.add<CoroutineFunctionCallComponent>(
+        SGF.SGM.getFuncDeclRef(fn, SGF.F.getResilienceExpansion()),
+        callee.getSubstitutions(), baseFormalType, isSuper, isOnSelfParameter,
+        getValueTypeData(SGF, accessKind, e), std::move(args));
+    return lv;
+  }
+
   // Some builtins serve to produce borrowable values as special cases.
   auto builtin = e->getFn()->getReferencedDecl();
   ASSERT(builtin && builtin.getDecl()->getModuleContext()->isBuiltinModule()
@@ -4321,7 +4434,7 @@ LValue SILGenLValue::visitDotSyntaxBaseIgnoredExpr(DotSyntaxBaseIgnoredExpr *e,
 /// an r-value (meaning that it can be borrowed only if that is not
 /// semantically detectable), or it acceptable to emit it as a borrowed
 /// storage reference?
-static bool shouldEmitSelfAsRValue(AccessorDecl *fn, CanType selfType,
+static bool shouldEmitSelfAsRValue(FuncDecl *fn, CanType selfType,
                                    bool forBorrowExpr) {
   if (fn->isStatic())
     return true;
@@ -4347,7 +4460,7 @@ static bool shouldEmitSelfAsRValue(AccessorDecl *fn, CanType selfType,
 }
 
 static SGFAccessKind getBaseAccessKindForAccessor(SILGenModule &SGM,
-                                                  AccessorDecl *accessor,
+                                                  FuncDecl *accessor,
                                                   CanType baseFormalType,
                                                   bool forBorrowExpr) {
   if (accessor->isMutating())

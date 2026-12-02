@@ -2918,6 +2918,7 @@ public:
     return Kind == DefaultArgument;
   }
 
+
   SILLocation getDefaultArgLoc() const {
     assert(isDefaultArg());
     auto storage = Value.get<DefaultArgumentStorage>(Kind);
@@ -3426,6 +3427,18 @@ Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
   if (!result)
     return nullptr;
 
+  // If we're borrowing a noncopyable value yielded borrowed or inout by a
+  // single-yield call, use it in place while the coroutine is suspended.
+  if (auto *apply = dyn_cast<ApplyExpr>(result.getStorageRef())) {
+    if (kind == StorageReferenceOperationKind::Borrow &&
+        StorageRefResult::isNoncopyableBorrowOrInoutSingleYieldCall(apply)) {
+      if (forceUnwrap) {
+        return forceUnwrap;
+      }
+      return result.getTransitiveRoot();
+    }
+  }
+
   // We want to perform a borrow/consume if the first piece of storage being
   // referenced is a move-only type.
 
@@ -3892,15 +3905,21 @@ private:
   /// in order to a "hole" (a null value) in Args.
   SmallVectorImpl<DelayedArgument> &DelayedArguments;
 
+  /// If set, inout arguments and borrows and consumes of storage are only
+  /// formally evaluated. Their l-values go here instead of being delayed, and
+  /// each also leaves a hole in Args.
+  SmallVectorImpl<ArgumentSource> *FormalLValues;
+
 public:
   ArgEmitter(SILGenFunction &SGF, SILLocation applyLoc,
              SILFunctionTypeRepresentation Rep, OptionSet options,
              ClaimedParamsRef paramInfos, SmallVectorImpl<ManagedValue> &args,
              SmallVectorImpl<DelayedArgument> &delayedArgs,
-             const ForeignInfo &foreign)
+             const ForeignInfo &foreign,
+             SmallVectorImpl<ArgumentSource> *formalLValues = nullptr)
       : SGF(SGF), ApplyLoc(applyLoc), Rep(Rep), Options(options),
         Foreign(foreign), ParamInfos(paramInfos), Args(args),
-        DelayedArguments(delayedArgs) {}
+        DelayedArguments(delayedArgs), FormalLValues(formalLValues) {}
 
   // origParamType is a parameter type.
   void
@@ -4060,7 +4079,9 @@ private:
     // substituted argument type by abstraction and/or bridging.
     auto paramSlice = claimNextParameters(1);
     SILParameterInfo param = paramSlice.front();
-    assert(arg.hasLValueType() == param.isIndirectInOut());
+    // A borrow or consume of storage whose access was delayed until this call
+    // is also an l-value.
+    assert(arg.hasLValueType() == param.isIndirectInOut() || arg.isLValue());
 
     // Make sure we use the same value category for these so that we
     // can hereafter just use simple equality checks to test for
@@ -4086,6 +4107,16 @@ private:
     if (param.isIndirectInOut()) {
       emitInOut(std::move(arg), loweredSubstArgType, loweredSubstParamType,
                 origParamType, substArgType);
+      return;
+    }
+
+    // A borrow or consume of storage whose access was delayed until this call.
+    if (arg.isLValue()) {
+      auto loc = arg.getLocation();
+      emitBorrowedOrConsumed(
+          std::move(arg).asKnownLValue(), loc, loweredSubstArgType,
+          loweredSubstParamType, origParamType, paramSlice,
+          /*isBorrowed*/ !param.isConsumedInCaller() && !isOwned);
       return;
     }
 
@@ -4270,8 +4301,9 @@ private:
     SILLocation loc = arg.getLocation();
 
     LValue lv = [&]{
-      // If the argument is already lowered to an LValue, it must be the
-      // receiver of a self argument, which will be the first inout.
+      // If the argument is already lowered to an LValue, it is the receiver of
+      // a self argument, or an argument whose access was delayed until this
+      // call.
       if (arg.isLValue()) {
         return std::move(arg).asKnownLValue();
       } else {
@@ -4288,7 +4320,11 @@ private:
 
     // Leave an empty space in the ManagedValue sequence and
     // remember that we had an inout argument.
-    DelayedArguments.emplace_back(DelayedArgument::InOut, std::move(lv), loc);
+    if (FormalLValues) {
+      FormalLValues->emplace_back(loc, std::move(lv));
+    } else {
+      DelayedArguments.emplace_back(DelayedArgument::InOut, std::move(lv), loc);
+    }
     Args.push_back(ManagedValue());
     return;
   }
@@ -4375,8 +4411,12 @@ private:
       argLV.addSubstToOrigComponent(origParamType, loweredSubstParamType);
     }
 
-    DelayedArguments.emplace_back(std::move(argLV), loc, origParamType,
-                                  claimedParams, isBorrowed);
+    if (FormalLValues) {
+      FormalLValues->emplace_back(loc, std::move(argLV));
+    } else {
+      DelayedArguments.emplace_back(std::move(argLV), loc, origParamType,
+                                    claimedParams, isBorrowed);
+    }
     Args.push_back(ManagedValue());
   }
 
@@ -6025,12 +6065,11 @@ RValue CallEmission::applyNormalCall(SGFContext C) {
       uncurriedContext, implicitActorHopTarget);
 }
 
-static void emitPseudoFunctionArguments(SILGenFunction &SGF,
-                                        SILLocation applyLoc,
-                                        AbstractionPattern origFnType,
-                                        CanFunctionType substFnType,
-                                        SmallVectorImpl<ManagedValue> &outVals,
-                                        PreparedArguments &&args);
+static void emitPseudoFunctionArguments(
+    SILGenFunction &SGF, SILLocation applyLoc, AbstractionPattern origFnType,
+    CanFunctionType substFnType, SmallVectorImpl<ManagedValue> &outVals,
+    PreparedArguments &&args,
+    SmallVectorImpl<ArgumentSource> *lvalueAccesses = nullptr);
 
 RValue CallEmission::applyEnumElementConstructor(SGFContext C) {
   SGFContext uncurriedContext = C;
@@ -8114,12 +8153,13 @@ static void collectFakeIndexParameters(SILGenFunction &SGF,
                                     convention});
 }
 
-static void emitPseudoFunctionArguments(SILGenFunction &SGF,
-                                        SILLocation applyLoc,
-                                        AbstractionPattern origFnType,
-                                        CanFunctionType substFnType,
-                                        SmallVectorImpl<ManagedValue> &outVals,
-                                        PreparedArguments &&args) {
+/// If `lvalueAccesses` is non-null, inout arguments and borrows and consumes of
+/// storage are formally evaluated but not accessed. Their l-values are appended
+/// to `lvalueAccesses`, and each leaves an empty slot in `outVals`.
+static void emitPseudoFunctionArguments(
+    SILGenFunction &SGF, SILLocation applyLoc, AbstractionPattern origFnType,
+    CanFunctionType substFnType, SmallVectorImpl<ManagedValue> &outVals,
+    PreparedArguments &&args, SmallVectorImpl<ArgumentSource> *lvalueAccesses) {
   auto substParams = substFnType->getParams();
 
   SmallVector<SILParameterInfo, 4> substParamTys;
@@ -8134,7 +8174,7 @@ static void emitPseudoFunctionArguments(SILGenFunction &SGF,
 
   ArgEmitter emitter(SGF, applyLoc, SILFunctionTypeRepresentation::Thin, {},
                      ClaimedParamsRef(substParamTys), argValues, delayedArgs,
-                     ForeignInfo{});
+                     ForeignInfo{}, lvalueAccesses);
 
   emitter.emitPreparedArgs(std::move(args), origFnType,
                            origFnType.getLifetimeDependencies(), 0);
@@ -8170,10 +8210,12 @@ CanFunctionType SILGenFunction::prepareStorageType(ValueDecl *decl,
   return computeSubstitutedType(interfaceType);
 }
 
-PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
-                                                 CanFunctionType substFnType,
-                                                 AccessStrategy strategy,
-                                                 ArgumentList *argList) {
+/// Implements `prepareIndices` and `prepareArgumentsForSingleCall`.
+static PreparedArguments prepareArgumentsImpl(SILGenFunction &SGF,
+                                              SILLocation loc,
+                                              CanFunctionType substFnType,
+                                              ArgumentList *argList,
+                                              bool delayLValueAccesses) {
   AbstractionPattern origFnType(substFnType);
 
   // Prepare the unevaluated index expression.
@@ -8182,8 +8224,10 @@ PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
 
   // Now, force it to be evaluated.
   SmallVector<ManagedValue, 4> argValues;
-  emitPseudoFunctionArguments(*this, loc, origFnType, substFnType,
-                              argValues, std::move(args));
+  SmallVector<ArgumentSource, 2> lvalueAccesses;
+  emitPseudoFunctionArguments(SGF, loc, origFnType, substFnType, argValues,
+                              std::move(args),
+                              delayLValueAccesses ? &lvalueAccesses : nullptr);
 
   // Finally, prepare the evaluated index expression. We might be calling
   // the getter and setter, and it is important to only evaluate the
@@ -8191,12 +8235,23 @@ PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
   PreparedArguments result(substParams);
 
   ArrayRef<ManagedValue> remainingArgs = argValues;
+  auto nextLValueAccess = lvalueAccesses.begin();
   for (auto i : indices(substParams)) {
     auto substParamType = substParams[i].getParameterType()->getCanonicalType();
+    bool isInOut = substParams[i].isInOut();
+    auto count = isInOut ? 1 : RValue::getRValueSize(substParamType);
+
+    // An argument whose access is delayed left a single empty slot. The call
+    // that claims the arguments begins the access.
+    if (count != 0 && !remainingArgs.front()) {
+      remainingArgs = remainingArgs.slice(1);
+      result.addArbitrary(std::move(*nextLValueAccess++));
+      continue;
+    }
 
     // An `inout` index is a single exclusive access on the argument, which the
     // emission above has already opened.
-    if (substParams[i].isInOut()) {
+    if (isInOut) {
       auto address = remainingArgs.front();
       remainingArgs = remainingArgs.slice(1);
       result.addArbitrary(ArgumentSource(
@@ -8208,15 +8263,29 @@ PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
       continue;
     }
 
-    auto count = RValue::getRValueSize(substParamType);
-    RValue elt(*this, remainingArgs.slice(0, count), substParamType);
+    RValue elt(SGF, remainingArgs.slice(0, count), substParamType);
     result.add(argList->getExpr(i), std::move(elt));
     remainingArgs = remainingArgs.slice(count);
   }
   assert(remainingArgs.empty());
+  assert(nextLValueAccess == lvalueAccesses.end());
 
   assert(result.isValid());
   return result;
+}
+
+PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
+                                                 CanFunctionType substFnType,
+                                                 AccessStrategy strategy,
+                                                 ArgumentList *argList) {
+  return prepareArgumentsImpl(*this, loc, substFnType, argList,
+                              /*delayLValueAccesses*/ false);
+}
+
+PreparedArguments SILGenFunction::prepareArgumentsForSingleCall(
+    SILLocation loc, CanFunctionType substFnType, ArgumentList *argList) {
+  return prepareArgumentsImpl(*this, loc, substFnType, argList,
+                              /*delayLValueAccesses*/ true);
 }
 
 SILDeclRef SILGenModule::getFuncDeclRef(FuncDecl *funcDecl,
@@ -8508,11 +8577,18 @@ SILGenFunction::emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
 
   emission.addCallSite(loc, std::move(subscriptIndices));
 
-  emission.setCanUnwind(canUnwindAccessorDeclRef(accessor));
+  // A single-yield function always runs to completion.
+  emission.setCanUnwind(isa<AccessorDecl>(accessor.getDecl()) &&
+                        canUnwindAccessorDeclRef(accessor));
 
   auto endApplyHandle = emission.applyCoroutine(yields);
 
   return endApplyHandle;
+}
+
+bool SILGenFunction::isSingleYieldCall(ApplyExpr *e) {
+  auto fnType = e->getFn()->getType()->getAs<AnyFunctionType>();
+  return fnType && fnType->isCoroutine();
 }
 
 ManagedValue SILGenFunction::emitBorrowMutateAccessor(
