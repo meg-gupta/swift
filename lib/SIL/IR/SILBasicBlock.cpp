@@ -214,6 +214,20 @@ SILFunctionArgument *SILBasicBlock::replaceFunctionArgument(
   return NewArg;
 }
 
+/// Trivial block arguments have no ownership, except a try_begin_apply token.
+/// Like the begin_apply token, it is guaranteed so that end_apply and
+/// abort_apply are recognized as lifetime-ending uses.
+static ValueOwnershipKind getPhiArgumentOwnership(SILFunction &F, SILType Ty,
+                                                  ValueOwnershipKind Kind) {
+  if (Ty.isObject() && Ty.is<SILTokenType>()) {
+    return Kind;
+  }
+  if (Ty.isTrivial(F)) {
+    return OwnershipKind::None;
+  }
+  return Kind;
+}
+
 /// Replace the ith BB argument with a new one with type Ty (and optional
 /// ValueDecl D).
 SILPhiArgument *SILBasicBlock::replacePhiArgument(unsigned i, SILType Ty,
@@ -224,8 +238,7 @@ SILPhiArgument *SILBasicBlock::replacePhiArgument(unsigned i, SILType Ty,
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
   SILFunction *F = getParent();
   SILModule &M = F->getModule();
-  if (Ty.isTrivial(*F))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*F, Ty, Kind);
 
   assert(ArgumentList[i]->use_empty() && "Expected no uses of the old BB arg!");
 
@@ -273,8 +286,7 @@ SILPhiArgument *SILBasicBlock::createPhiArgument(SILType Ty,
                                                  bool isReborrow,
                                                  bool isEscaping) {
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
-  if (Ty.isTrivial(*getParent()))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*getParent(), Ty, Kind);
   return new (getModule())
       SILPhiArgument(this, Ty, Kind, D, isReborrow, isEscaping);
 }
@@ -285,8 +297,7 @@ SILPhiArgument *SILBasicBlock::insertPhiArgument(unsigned AtArgPos, SILType Ty,
                                                  bool isReborrow,
                                                  bool isEscaping) {
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
-  if (Ty.isTrivial(*getParent()))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*getParent(), Ty, Kind);
   auto *arg =
       new (getModule()) SILPhiArgument(Ty, Kind, D, isReborrow, isEscaping);
   arg->parentBlock = this;

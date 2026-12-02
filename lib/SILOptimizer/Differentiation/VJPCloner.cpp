@@ -485,10 +485,10 @@ public:
   }
 
   void visitEndApplyInst(EndApplyInst *eai) {
-    BeginApplyInst *bai = eai->getBeginApply();
+    auto *bai = dyn_cast<BeginApplyInst>(eai->getBeginApply().getInstruction());
 
     // If callee should not be differentiated, do standard cloning.
-    if (!pullbackInfo.shouldDifferentiateApplySite(bai)) {
+    if (!bai || !pullbackInfo.shouldDifferentiateApplySite(bai)) {
       LLVM_DEBUG(getADDebugStream() << "No active results:\n" << *bai << '\n');
       TypeSubstCloner::visitEndApplyInst(eai);
       return;

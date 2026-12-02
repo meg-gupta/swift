@@ -209,6 +209,16 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
     return;
   }
 
+  case SILInstructionKind::TryBeginApplyInst: {
+    auto *TBAI = cast<TryBeginApplyInst>(T);
+    auto *succBB = edgeIdx == 0 ? TBAI->getNormalBB() : TBAI->getErrorBB();
+    for (auto *arg : succBB->getArguments()) {
+      args.push_back(newEdgeBB->createPhiArgument(arg->getType(),
+                                                  arg->getOwnershipKind()));
+    }
+    return;
+  }
+
   case SILInstructionKind::YieldInst:
     // The edges from 'yield' never have branch arguments.
     return;

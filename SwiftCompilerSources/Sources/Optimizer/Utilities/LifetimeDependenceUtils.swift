@@ -97,7 +97,7 @@ struct LifetimeDependence : CustomStringConvertible {
       case .access, .local, .global, .unknown:
         break        
       case let .yield(value):
-        precondition(value.definingInstruction is BeginApplyInst)
+        precondition(value.coroutineApplySite != nil)
       case let .owned(value):
         precondition(value.ownership == .owned)
       case let .borrowed(beginBorrow):
@@ -575,8 +575,10 @@ extension LifetimeDependence.Scope {
       return range
     case let .yield(value):
       // This assumes @inout or @in_guaranteed convention.
-      let def = value.definingInstruction!
-      var range = InstructionRange(begin: def, context)
+      let def = value.coroutineApplySite!
+      var range = InstructionRange(begin: def.suspendedBlock == def.parentBlock
+                                     ? def : def.suspendedBlock.instructions.first!,
+                                   context)
       _ = BorrowingInstruction(def)!.visitScopeEndingOperands(context) {
         range.insert($0.instruction)
         return .continueWalk
@@ -1038,7 +1040,7 @@ extension LifetimeDependenceDefUseWalker {
     switch operand.instruction {
     case let ba as BeginAccessInst:
       return walkDownAddressUses(of: ba)
-    case let ba as BeginApplyInst:
+    case let ba as any CoroutineApplySite:
       // visitAppliedUse only calls scopedAddressUse for ~Escapable
       // arguments that are not propagated to a result. Here, we only
       // care about the scope of the call.
@@ -1152,6 +1154,13 @@ extension LifetimeDependenceDefUseWalker {
         }
       }
       // lifetime to account for the scope of any arguments.
+      return visitInnerBorrowUses(of: borrowInst, operand: operand)
+    case let .tryBeginApply(tbai):
+      for yield in tbai.yieldedValues {
+        if walkDownUses(of: yield, using: operand) == .abortWalk {
+          return .abortWalk
+        }
+      }
       return visitInnerBorrowUses(of: borrowInst, operand: operand)
     case .partialApply, .markDependence:
       fatalError("OwnershipUseVisitor should bypass partial_apply [on_stack] "

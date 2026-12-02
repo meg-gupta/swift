@@ -3029,6 +3029,7 @@ bool SimplifyCFG::simplifyBlocks() {
       break;
     case TermKind::ThrowInst:
     case TermKind::ThrowAddrInst:
+    case TermKind::TryBeginApplyInst:
     case TermKind::DynamicMethodBranchInst:
     case TermKind::ReturnInst:
     case TermKind::ReturnBorrowInst:

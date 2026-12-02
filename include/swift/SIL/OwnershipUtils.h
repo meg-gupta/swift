@@ -283,6 +283,7 @@ public:
     case SILInstructionKind::StoreBorrowInst:
       return Kind::StoreBorrow;
     case SILInstructionKind::BeginApplyInst:
+    case SILInstructionKind::TryBeginApplyInst:
       return Kind::BeginApply;
     case SILInstructionKind::BranchInst:
       return Kind::Branch;
@@ -509,6 +510,9 @@ public:
     case ValueKind::SILFunctionArgument:
       return Kind::SILFunctionArgument;
     case ValueKind::SILPhiArgument: {
+      if (value->isBeginApplyToken()) {
+        return Kind::BeginApplyToken;
+      }
       if (llvm::any_of(value->getParentBlock()->getPredecessorBlocks(),
                        [](SILBasicBlock *block) {
                          return !isa<BranchInst>(block->getTerminator());
@@ -1241,6 +1245,9 @@ public:
       auto *phiArg = cast<SILPhiArgument>(value);
       if (dyn_cast_or_null<TryApplyInst>(phiArg->getSingleTerminator())) {
         return Kind::TryApply;
+      }
+      if (CoroutineApplySite::forYieldedValue(phiArg)) {
+        return Kind::BeginApply;
       }
       if (llvm::all_of(phiArg->getParent()->getPredecessorBlocks(),
                        [](SILBasicBlock *block) {

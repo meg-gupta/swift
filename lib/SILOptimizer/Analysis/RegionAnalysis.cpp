@@ -453,6 +453,7 @@ struct TermArgSources {
     case TermKind::YieldInst:
     case TermKind::UnwindInst:
     case TermKind::TryApplyInst:
+    case TermKind::TryBeginApplyInst:
     case TermKind::SwitchValueInst:
     case TermKind::SwitchEnumInst:
     case TermKind::SwitchEnumAddrInst:
@@ -2552,6 +2553,13 @@ public:
       return;
     }
 
+    if (auto *tryBeginApplyInst = dyn_cast<TryBeginApplyInst>(inst)) {
+      copy(tryBeginApplyInst->getNormalBB()->getArguments(),
+           std::back_inserter(foundResults));
+      foundResults.emplace_back(tryBeginApplyInst->getErrorBB()->getArgument(0));
+      return;
+    }
+
     llvm::report_fatal_error("all apply instructions should be covered");
   }
 
@@ -3128,10 +3136,10 @@ public:
 
     if (auto *eai = dyn_cast<EndApplyInst>(inst)) {
       // FIXME: This might not be not entirely correct.
-      auto *bai = eai->getBeginApply();
+      auto *coroutine = eai->getBeginApply().getInstruction();
       return translateSILMultiAssign(
           eai->getResults(), ArrayRef<Operand *>(),
-          makeOperandRefRange(bai->getAllOperands()), {});
+          makeOperandRefRange(coroutine->getAllOperands()), {});
     }
 
     auto fas = FullApplySite::isa(inst);
@@ -4276,6 +4284,7 @@ CONSTANT_TRANSLATION(BeginApplyInst, Apply)
 CONSTANT_TRANSLATION(BuiltinInst, Apply)
 CONSTANT_TRANSLATION(TryApplyInst, Apply)
 CONSTANT_TRANSLATION(EndApplyInst, Apply)
+CONSTANT_TRANSLATION(TryBeginApplyInst, Apply)
 
 //===---
 // Asserting

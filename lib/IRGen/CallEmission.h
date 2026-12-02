@@ -104,6 +104,7 @@ protected:
                                            Explosion &out) = 0;
   void emitYieldsToExplosion(Explosion &out);
   void emitAddressResultToExplosion(Explosion &out);
+  void extractYieldsToExplosion(llvm::CallBase *call, Explosion &out);
   void setKeyPathAccessorArguments(Explosion &in, bool isOutlined,
                                    Explosion &out);
   virtual FunctionPointer getCalleeFunctionPointer() = 0;
@@ -163,6 +164,20 @@ public:
   void emitToMemory(Address addr, const LoadableTypeInfo &substResultTI,
                     bool isOutlined);
   void emitToExplosion(Explosion &out, bool isOutlined);
+
+  /// Emit the ramp call of a coroutine that can throw before it yields. If it
+  /// throws, the continuation is null and the yields are undefined, so call
+  /// emitYieldsToExplosion only on the path where the error slot is null.
+  llvm::CallBase *emitThrowingCoroutineCall() {
+    assert(IsCoroutine);
+    return emitCallSite();
+  }
+
+  /// Extract the continuation and the yields from the result of
+  /// emitThrowingCoroutineCall.
+  void emitYieldsToExplosion(llvm::CallBase *call, Explosion &out) {
+    extractYieldsToExplosion(call, out);
+  }
 
   llvm::CallBase *emitCoroutineAsOrdinaryFunction() {
     assert(IsCoroutine);

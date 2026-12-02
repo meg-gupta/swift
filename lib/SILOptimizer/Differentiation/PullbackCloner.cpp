@@ -1365,7 +1365,7 @@ public:
   }
 
   void visitAbortApplyInst(AbortApplyInst *aai) {
-    BeginApplyInst *bai = aai->getBeginApply();
+    auto *bai = cast<BeginApplyInst>(aai->getBeginApply().getInstruction());
     assert(getPullbackInfo().shouldDifferentiateApplySite(bai));
 
     // abort_apply differentiation is not yet supported.
@@ -1375,7 +1375,7 @@ public:
   }
 
   void visitEndApplyInst(EndApplyInst *eai) {
-    BeginApplyInst *bai = eai->getBeginApply();
+    auto *bai = cast<BeginApplyInst>(eai->getBeginApply().getInstruction());
     assert(getPullbackInfo().shouldDifferentiateApplySite(bai));
 
     // Replace a call to a function with a call to its pullback.

@@ -1694,7 +1694,7 @@ public:
   Result visitGlobalAccess(SILValue global) {
     return asImpl().visitBase(global, AccessStorage::Global);
   }
-  Result visitYieldAccess(MultipleValueInstructionResult *yield) {
+  Result visitYieldAccess(SILValue yield) {
     return asImpl().visitBase(yield, AccessStorage::Yield);
   }
   Result visitBorrowMutateAccessorAccess(ApplyInst *apply) {
@@ -1826,6 +1826,12 @@ Result AccessUseDefChainVisitor<Impl, Result>::visit(SILValue sourceAddr) {
     auto *phiArg = cast<SILPhiArgument>(sourceAddr);
     if (phiArg->isPhi()) {
       return asImpl().visitPhi(phiArg);
+    }
+
+    // A yield is effectively a nested access, enforced independently in
+    // the caller and callee.
+    if (CoroutineApplySite::forYieldedValue(phiArg)) {
+      return asImpl().visitYieldAccess(phiArg);
     }
 
     // A non-phi block argument may be a box value projected out of

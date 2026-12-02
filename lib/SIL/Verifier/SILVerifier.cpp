@@ -859,6 +859,7 @@ struct ImmutableAddressUseVerifier {
       case SILInstructionKind::TryApplyInst:
       case SILInstructionKind::PartialApplyInst:
       case SILInstructionKind::BeginApplyInst:
+      case SILInstructionKind::TryBeginApplyInst:
         return isConsumingOrMutatingApplyUse(use);
       }
     });
@@ -935,6 +936,7 @@ struct ImmutableAddressUseVerifier {
       case SILInstructionKind::TryApplyInst:
       case SILInstructionKind::PartialApplyInst:
       case SILInstructionKind::BeginApplyInst:
+      case SILInstructionKind::TryBeginApplyInst:
         if (isConsumingOrMutatingApplyUse(use))
           return true;
         break;
@@ -2048,6 +2050,14 @@ public:
              value == bai->getCalleeAllocationResult();
     }
 
+    if (auto *arg = SILArgument::isTerminatorResult(value)) {
+      if (auto *tbai = dyn_cast_or_null<TryBeginApplyInst>(
+              arg->getTerminatorForResult())) {
+        return value == tbai->getTokenArgument() ||
+               value == tbai->getCalleeAllocationArgument();
+      }
+    }
+
     if (isa<OpenPackElementInst>(value))
       return true;
 
@@ -2521,23 +2531,84 @@ public:
             "cannot call an async function from a non async function");
   }
 
+  void checkTryBeginApplyInst(TryBeginApplyInst *AI) {
+    checkFullApplySite(AI);
+
+    SILFunctionConventions calleeConv(AI->getSubstCalleeType(), fnConv.silConv);
+    require(calleeConv.funcTy->getCoroutineKind() ==
+                SILCoroutineKind::YieldOnce2,
+            "first operand of try_begin_apply must be a yield_once_2 "
+            "coroutine");
+    require(!calleeConv.funcTy->isAsync(),
+            "try_begin_apply cannot call an async coroutine");
+    require(calleeConv.funcTy->hasErrorResult(),
+            "try_begin_apply must call function with error result");
+    if (!calleeConv.funcTy->hasErrorResult()) {
+      return;
+    }
+    require(!calleeConv.getNumIndirectSILErrorResults(),
+            "try_begin_apply cannot call function with indirect error result");
+
+    auto *normalBB = AI->getNormalBB();
+    require(normalBB->getSinglePredecessorBlock() == AI->getParent(),
+            "normal destination of try_begin_apply must have a single "
+            "predecessor");
+    auto yields = calleeConv.getYields();
+    require(normalBB->getNumArguments() ==
+                yields.size() + (AI->isCalleeAllocated() ? 2 : 1),
+            "normal destination of try_begin_apply must take the yields, the "
+            "token and the allocation");
+    if (normalBB->getNumArguments() !=
+        yields.size() + (AI->isCalleeAllocated() ? 2 : 1)) {
+      return;
+    }
+    for (auto i : indices(yields)) {
+      requireSameType(
+          normalBB->getArgument(i)->getType(),
+          calleeConv.getSILType(yields[i], F.getTypeExpansionContext()),
+          "callee yield type does not match try_begin_apply normal argument "
+          "type");
+    }
+    auto tokenTy = SILType::getSILTokenType(F.getASTContext());
+    requireSameType(AI->getTokenArgument()->getType(), tokenTy,
+                    "try_begin_apply token must have SILToken type");
+    if (F.hasOwnership()) {
+      require(AI->getTokenArgument()->getOwnershipKind() ==
+                  OwnershipKind::Guaranteed,
+              "try_begin_apply token must have guaranteed ownership");
+    }
+    if (auto *alloc = AI->getCalleeAllocationArgument()) {
+      requireSameType(alloc->getType(), tokenTy.getAddressType(),
+                      "try_begin_apply allocation must have *SILToken type");
+    }
+
+    auto *errorBB = AI->getErrorBB();
+    require(errorBB->getNumArguments() == 1,
+            "error destination of try_begin_apply must take one argument");
+    if (errorBB->getNumArguments() != 1) {
+      return;
+    }
+    requireSameType(errorBB->getArgument(0)->getType(),
+                    calleeConv.getSILErrorType(F.getTypeExpansionContext()),
+                    "error destination of try_begin_apply must take argument "
+                    "of error result type");
+  }
+
   void checkAbortApplyInst(AbortApplyInst *AI) {
-    require(getAsResultOf<BeginApplyInst>(AI->getOperand())->isBeginApplyToken(),
+    require(AI->getOperand()->isBeginApplyToken(),
             "operand of abort_apply must be a begin_apply");
-    auto *mvi = getAsResultOf<BeginApplyInst>(AI->getOperand());
-    auto *bai = cast<BeginApplyInst>(mvi->getParent());
     // `abort_apply` is valid for legacy `_read`/`_modify` accessors
     // It is never valid for `yielding borrow`/`yielding mutate`
-    require(!bai->getSubstCalleeType()->isCalleeAllocatedCoroutine(),
+    require(!AI->getBeginApply().isCalleeAllocated(),
             "abort_apply of callee-allocated yield-once coroutine!?");
   }
 
   void checkEndApplyInst(EndApplyInst *AI) {
-    require(getAsResultOf<BeginApplyInst>(AI->getOperand())->isBeginApplyToken(),
+    require(AI->getOperand()->isBeginApplyToken(),
             "operand of end_apply must be a begin_apply");
 
-    BeginApplyInst *bai = AI->getBeginApply();
-    SILFunctionConventions calleeConv(bai->getSubstCalleeType(), fnConv.silConv);
+    auto bai = AI->getBeginApply();
+    SILFunctionConventions calleeConv(bai.getSubstCalleeType(), fnConv.silConv);
 
     requireSameType(
       AI->getType(), calleeConv.getSILResultType(F.getTypeExpansionContext()),
@@ -4304,13 +4375,15 @@ public:
 
   void checkDeallocStackInst(DeallocStackInst *DI) {
     auto isTokenFromCalleeAllocatedBeginApply = [](SILValue value) -> bool {
-      auto *inst = value->getDefiningInstruction();
-      if (!inst)
+      auto *inst = value->getDefiningInstructionOrTerminator();
+      if (!inst) {
         return false;
-      auto *bai = dyn_cast<BeginApplyInst>(inst);
-      if (!bai)
+      }
+      auto coroutine = CoroutineApplySite::isa(inst);
+      if (!coroutine) {
         return false;
-      return value == bai->getCalleeAllocationResult();
+      }
+      return value == coroutine.getCalleeAllocation();
     };
     require(isa<SILUndef>(DI->getOperand()) ||
                 isa<AllocStackInst>(DI->getOperand()) ||

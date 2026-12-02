@@ -2506,16 +2506,13 @@ public:
                                 SubstitutionMap subs,
                                 ArrayRef<SILValue> args);
 
-  std::tuple<MultipleValueInstructionResult *, CleanupHandle, SILValue,
-             CleanupHandle>
+  std::tuple<SILValue, CleanupHandle, SILValue, CleanupHandle>
   emitBeginApplyWithRethrow(SILLocation loc, SILValue fn, SILType substFnType,
                             bool canUnwind, SubstitutionMap subs,
                             ArrayRef<SILValue> args,
                             SmallVectorImpl<SILValue> &yields);
-  SILValue emitEndApplyWithRethrow(SILLocation loc,
-                                   MultipleValueInstructionResult *token,
-                                   SILValue allocation,
-                                   SILType resultType);
+  SILValue emitEndApplyWithRethrow(SILLocation loc, SILValue token,
+                                   SILValue allocation, SILType resultType);
 
   ManagedValue emitExtractFunctionIsolation(SILLocation loc,
                                         ArgumentSource &&fnValue);

@@ -110,7 +110,7 @@ extension LifetimeDependentApply {
       return nil
     }
     var info = LifetimeSourceInfo()
-    if let beginApply = applySite as? BeginApplyInst {
+    if let beginApply = applySite as? any CoroutineApplySite {
       return getYieldDependenceSources(beginApply: beginApply)
     }
     // applySite.captureDependence is ignored here because captures are always an inherited dependence relative to the
@@ -126,7 +126,7 @@ extension LifetimeDependentApply {
     return info
   }
 
-  func getYieldDependenceSources(beginApply: BeginApplyInst) -> LifetimeSourceInfo? {
+  func getYieldDependenceSources(beginApply: any CoroutineApplySite) -> LifetimeSourceInfo? {
     var info = LifetimeSourceInfo()
     let hasScopedYield = applySite.parameterOperands.contains {
       if let dep = applySite.resultDependence(on: $0) {
@@ -136,7 +136,7 @@ extension LifetimeDependentApply {
     }
     if hasScopedYield {
       // for consistency, we use yieldAddress if any yielded value is an address.
-      let targetKind = beginApply.yieldedValues.contains(where: { $0.type.isAddress })
+      let targetKind = beginApply.yields.contains(where: { $0.type.isAddress })
         ? TargetKind.yieldAddress : TargetKind.yield
       info.sources.push(LifetimeSource(targetKind: targetKind,
                                        convention: .scope(addressable: false, addressableForDeps: false),
@@ -155,7 +155,7 @@ extension LifetimeDependentApply {
         // since we introduce dependence on the begin_apply's token as well.
         // This can lead to duplicate lifetime dependence diagnostics in some cases.
         // However this is neccessary for safety when begin_apply gets inlined which will delete the dependence on the token.
-        for yieldedValue in beginApply.yieldedValues {
+        for yieldedValue in beginApply.yields {
           let targetKind = yieldedValue.type.isAddress ? TargetKind.yieldAddress : TargetKind.yield
           let isInout = applySite.convention(of: operand)?.isInout ?? false
           info.sources.push(LifetimeSource(targetKind: targetKind, convention: dep, isInout: isInout,

@@ -1349,6 +1349,7 @@ bool SILInstruction::mayRelease() const {
   case SILInstructionKind::ApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
   case SILInstructionKind::AbortApplyInst:
   case SILInstructionKind::EndApplyInst:
   case SILInstructionKind::YieldInst:
@@ -1524,6 +1525,16 @@ SILInstruction::getStackAllocation() const {
     return std::nullopt;
   }
 
+  // The allocation is live only in the normal block, so clients that track
+  // the stack per block must push it on entry to that block.
+  if (auto *TBAI = dyn_cast<TryBeginApplyInst>(this)) {
+    if (auto *alloc = TBAI->getCalleeAllocationArgument()) {
+      return StackAllocation::getUnchecked(
+          alloc, StackAllocationKind::CalleeAllocatedBeginApply);
+    }
+    return std::nullopt;
+  }
+
   if (auto *BI = dyn_cast<BuiltinInst>(this)) {
     // FIXME: BuiltinValueKind::StartAsyncLetWithLocalBuffer
     if (auto BK = BI->getBuiltinKind()) {
@@ -1600,7 +1611,10 @@ SILInstruction::getStackDeallocation() const {
     if (isa<PartialApplyInst>(alloc))
       return StackDeallocation::getUnchecked(alloc, DSI,
                                            StackAllocationKind::PartialApply);
-    assert(isa<BeginApplyInst>(alloc->getDefiningInstruction()));
+    assert(isa_and_nonnull<BeginApplyInst>(
+               alloc->getDefiningInstructionOrTerminator()) ||
+           isa_and_nonnull<TryBeginApplyInst>(
+               alloc->getDefiningInstructionOrTerminator()));
     return StackDeallocation::getUnchecked(alloc, DSI,
                               StackAllocationKind::CalleeAllocatedBeginApply);
   }
@@ -1683,7 +1697,8 @@ bool SILInstruction::mayRequirePackMetadata(SILFunction const &F) const {
   case SILInstructionKind::PartialApplyInst:
   case SILInstructionKind::ApplyInst:
   case SILInstructionKind::BeginApplyInst:
-  case SILInstructionKind::TryApplyInst: {
+  case SILInstructionKind::TryApplyInst:
+  case SILInstructionKind::TryBeginApplyInst: {
     // Check the function type for packs.
     auto apply = ApplySite::isa(const_cast<SILInstruction *>(this));
     if (typeOrLayoutInvolvesPack(apply.getCallee()->getType(), F))
@@ -1811,8 +1826,9 @@ bool SILInstruction::isTriviallyDuplicatable() const {
 
   // begin_apply creates a token that has to be directly used by the
   // corresponding end_apply and abort_apply.
-  if (isa<BeginApplyInst>(this))
+  if (isa<BeginApplyInst, TryBeginApplyInst>(this)) {
     return false;
+  }
 
   // dynamic_method_br is not duplicatable because IRGen does not support phi
   // nodes of objc_method type.
@@ -2651,6 +2667,8 @@ template SILDeclRef ApplyInstBase<BeginApplyInst, MultipleValueInstruction,
                                   false>::getCalleeDeclRef() const;
 template SILDeclRef
 ApplyInstBase<TryApplyInst, TryApplyInstBase, false>::getCalleeDeclRef() const;
+template SILDeclRef ApplyInstBase<TryBeginApplyInst, TryApplyInstBase,
+                                  false>::getCalleeDeclRef() const;
 
 #ifndef NDEBUG
 

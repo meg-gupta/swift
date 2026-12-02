@@ -705,6 +705,66 @@ replaceBeginApplyInst(SILBuilder &builder, SILPassManager *pm, SILLocation loc,
   return {newBAI, changedCFG};
 }
 
+// Return the new try_begin_apply and true if a cast required CFG
+// modification.
+static std::pair<TryBeginApplyInst *, bool /* changedCFG */>
+replaceTryBeginApplyInst(SILBuilder &builder, SILPassManager *pm,
+                         SILLocation loc, TryBeginApplyInst *oldTBAI,
+                         SILValue newFn, SubstitutionMap newSubs,
+                         ArrayRef<SILValue> newArgs,
+                         ArrayRef<SILValue> newArgBorrows) {
+  bool changedCFG = false;
+  SILBasicBlock *normalBB = oldTBAI->getNormalBB();
+  SILBasicBlock *errorBB = oldTBAI->getErrorBB();
+
+  // Note that this makes this block temporarily double-terminated!
+  // We won't fix that until deleteDevirtualizedApply.
+  auto *newTBAI = builder.createTryBeginApply(loc, newFn, newSubs, newArgs,
+                                              normalBB, errorBB,
+                                              oldTBAI->getApplyOptions());
+
+  // Give the normal block's yields the new callee's yield types.
+  SmallVector<SILType, 4> newTypes;
+  SmallVector<ValueOwnershipKind, 4> newOwnerships;
+  TryBeginApplyInst::getNormalBlockArgumentTypes(
+      builder.getFunction(), newTBAI->getSubstCalleeType(), newTypes,
+      newOwnerships);
+  builder.setInsertionPoint(normalBB->begin());
+  for (unsigned i : range(newTBAI->getNumYields())) {
+    auto *oldYield = normalBB->getArgument(i);
+    if (oldYield->getType() == newTypes[i]) {
+      continue;
+    }
+    auto *newYield =
+        normalBB->insertPhiArgument(i, newTypes[i], newOwnerships[i]);
+    auto yieldCastRes = castValueToABICompatibleType(
+        &builder, pm, loc, newYield, newTypes[i], oldYield->getType());
+    oldYield->replaceAllUsesWith(yieldCastRes.first);
+    normalBB->eraseArgument(i + 1);
+    changedCFG |= yieldCastRes.second;
+  }
+
+  if (newArgBorrows.empty()) {
+    return {newTBAI, changedCFG};
+  }
+
+  for (auto *use : newTBAI->getEndApplyUses()) {
+    SILBuilderWithScope borrowBuilder(
+      &*std::next(use->getUser()->getIterator()),
+      builder.getBuilderContext());
+    for (SILValue borrow : newArgBorrows) {
+      borrowBuilder.createEndBorrow(loc, borrow);
+    }
+  }
+  SILBuilderWithScope errorBuilder(&*errorBB->begin(),
+                                   builder.getBuilderContext());
+  for (SILValue borrow : newArgBorrows) {
+    errorBuilder.createEndBorrow(loc, borrow);
+  }
+
+  return {newTBAI, changedCFG};
+}
+
 // Return the new partial_apply and true if a cast required CFG modification.
 static std::pair<PartialApplyInst *, bool /* changedCFG */>
 replacePartialApplyInst(SILBuilder &builder, SILPassManager *pm, SILLocation loc,
@@ -748,6 +808,11 @@ replaceApplySite(SILBuilder &builder, SILPassManager *pm, SILLocation loc, Apply
     auto *oldBAI = dyn_cast<BeginApplyInst>(oldAS);
     return replaceBeginApplyInst(builder, pm, loc, oldBAI, newFn, newSubs, newArgs,
                                  newArgBorrows);
+  }
+  case ApplySiteKind::TryBeginApplyInst: {
+    auto *oldTBAI = cast<TryBeginApplyInst>(oldAS);
+    return replaceTryBeginApplyInst(builder, pm, loc, oldTBAI, newFn, newSubs,
+                                    newArgs, newArgBorrows);
   }
   case ApplySiteKind::PartialApplyInst: {
     assert(newArgBorrows.empty());

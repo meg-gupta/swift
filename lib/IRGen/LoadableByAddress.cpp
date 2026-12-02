@@ -734,6 +734,7 @@ void LargeValueVisitor::mapValueStorage() {
       case SILInstructionKind::ApplyInst:
       case SILInstructionKind::TryApplyInst:
       case SILInstructionKind::BeginApplyInst:
+      case SILInstructionKind::TryBeginApplyInst:
       case SILInstructionKind::PartialApplyInst: {
         visitApply(ApplySite(currIns));
         break;
@@ -879,10 +880,12 @@ void LargeValueVisitor::visitApply(ApplySite applySite) {
 
   // For coroutines, we need to consider the yields, not the direct result
   // (which should always be void).
-  if (auto beginApply = dyn_cast<BeginApplyInst>(applySite)) {
-    for (auto yield : beginApply->getYieldedValues()) {
+  if (auto beginApply = CoroutineApplySite::isa(applySite.getInstruction())) {
+    SmallVector<SILValue, 4> yields;
+    beginApply.getYieldedValues(yields);
+    for (auto yield : yields) {
       auto oldYieldType = yield->getType();
-      auto newYieldType = pass.getNewSILType(beginApply->getSubstCalleeType(),
+      auto newYieldType = pass.getNewSILType(beginApply.getSubstCalleeType(),
                                              oldYieldType);
       if (oldYieldType != newYieldType) {
         pass.applies.push_back(applySite.getInstruction());
@@ -1277,6 +1280,7 @@ void LoadableStorageAllocation::replaceLoadWithCopyAddr(
     case SILInstructionKind::ApplyInst:
     case SILInstructionKind::TryApplyInst:
     case SILInstructionKind::BeginApplyInst:
+    case SILInstructionKind::TryBeginApplyInst:
     case SILInstructionKind::PartialApplyInst: {
       if (std::find(pass.applies.begin(), pass.applies.end(), userIns) ==
           pass.applies.end()) {
@@ -1372,6 +1376,7 @@ static bool hasMandatoryRewriteUse(StructLoweringState &pass,
     case SILInstructionKind::ApplyInst:
     case SILInstructionKind::TryApplyInst:
     case SILInstructionKind::BeginApplyInst:
+    case SILInstructionKind::TryBeginApplyInst:
     case SILInstructionKind::PartialApplyInst: {
       ApplySite site(userIns);
       SILValue callee = site.getCallee();
@@ -1419,6 +1424,7 @@ void LoadableStorageAllocation::replaceLoadWithCopyAddrForModifiable(
     case SILInstructionKind::ApplyInst:
     case SILInstructionKind::TryApplyInst:
     case SILInstructionKind::BeginApplyInst:
+    case SILInstructionKind::TryBeginApplyInst:
     case SILInstructionKind::PartialApplyInst: {
       ApplySite site(userIns);
       if (!modifiableApply(site, pass.Mod)) {
@@ -1988,6 +1994,7 @@ static bool allUsesAreReplaceable(StructLoweringState &pass,
     case SILInstructionKind::ApplyInst:
     case SILInstructionKind::TryApplyInst:
     case SILInstructionKind::BeginApplyInst:
+    case SILInstructionKind::TryBeginApplyInst:
     case SILInstructionKind::PartialApplyInst: {
       // Replaceable only if it is not the function pointer
       ApplySite site(userIns);
@@ -2996,6 +3003,37 @@ void LoadableByAddress::recreateSingleApply(
     }
     break;
   }
+  case SILInstructionKind::TryBeginApplyInst: {
+    auto oldApply = cast<TryBeginApplyInst>(applyInst);
+    auto *normalBB = oldApply->getNormalBB();
+    auto newApply = applyBuilder.createTryBeginApply(
+        oldApply->getLoc(), callee, applySite.getSubstitutionMap(), callArgs,
+        normalBB, oldApply->getErrorBB(), oldApply->getApplyOptions());
+
+    // The normal block's yields take the new callee's yield types. As for
+    // begin_apply, load a yield that became indirect.
+    SmallVector<SILType, 4> newTypes;
+    SmallVector<ValueOwnershipKind, 4> newOwnerships;
+    TryBeginApplyInst::getNormalBlockArgumentTypes(
+        *F, newApply->getSubstCalleeType(), newTypes, newOwnerships);
+    SILBuilderWithScope yieldBuilder(&*normalBB->begin());
+    for (unsigned i : range(newApply->getNumYields())) {
+      auto *oldValue = normalBB->getArgument(i);
+      if (oldValue->getType() == newTypes[i]) {
+        continue;
+      }
+      SILValue newValue =
+          normalBB->insertPhiArgument(i, newTypes[i], newOwnerships[i]);
+      if (!oldValue->getType().isAddress() && newValue->getType().isAddress()) {
+        assert(!F->hasOwnership() && "borrowed yields not yet supported here");
+        newValue = yieldBuilder.createLoad(applyInst->getLoc(), newValue,
+                                           LoadOwnershipQualifier::Unqualified);
+      }
+      oldValue->replaceAllUsesWith(newValue);
+      normalBB->eraseArgument(i + 1);
+    }
+    break;
+  }
   case SILInstructionKind::PartialApplyInst: {
     auto *castedApply = cast<PartialApplyInst>(applyInst);
     // Change the type of the Closure
@@ -3467,6 +3505,7 @@ void LoadableByAddress::run() {
               case SILInstructionKind::ApplyInst:
               case SILInstructionKind::TryApplyInst:
               case SILInstructionKind::BeginApplyInst:
+              case SILInstructionKind::TryBeginApplyInst:
               case SILInstructionKind::PartialApplyInst: {
                 if (modApplies.count(currInstr) == 0) {
                   modApplies.insert(currInstr);
@@ -4109,6 +4148,7 @@ void LargeLoadableHeuristic::visit(SILInstruction *i) {
     case SILInstructionKind::PartialApplyInst:
     case SILInstructionKind::TryApplyInst:
     case SILInstructionKind::BeginApplyInst:
+    case SILInstructionKind::TryBeginApplyInst:
       if (!isAddress)
         entry.addFunctionUseOrReturn();
       break;
@@ -4871,6 +4911,10 @@ protected:
 
   void visitTryApplyInst(TryApplyInst *apply) { visitApplySite(apply); }
 
+  void visitTryBeginApplyInst(TryBeginApplyInst *apply) {
+    visitApplySite(apply);
+  }
+
   void visitPartialApplyInst(PartialApplyInst *apply) { visitApplySite(apply); }
 
   void visitReturnInst(ReturnInst *r) {
@@ -5312,7 +5356,10 @@ static void runPeepholesAndReg2Mem(SILPassManager *pm, SILModule *silMod,
           // Large try apply results have to be stored to their stack location
           // in the success block.
           if (auto *pred = bb.getSinglePredecessorBlock()) {
-            if (isa<TryApplyInst>(pred->getTerminator()) ||
+            if (isa<TryBeginApplyInst>(pred->getTerminator())) {
+              shouldDeleteBlockArgument = false;
+              largeTryApplyResults.push_back(std::make_pair(addr, arg));
+            } else if (isa<TryApplyInst>(pred->getTerminator()) ||
                 isa<SwitchEnumInst>(pred->getTerminator()) ||
                 isa<CheckedCastBranchInst>(pred->getTerminator())) {
               assert(bb.getArguments().size() == 1);

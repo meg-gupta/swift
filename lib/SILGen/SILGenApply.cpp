@@ -2166,15 +2166,48 @@ static void emitRawApply(SILGenFunction &SGF,
 
   auto resultType = substFnConv.getSILResultType(SGF.getTypeExpansionContext());
 
-  // If the function is a coroutine, we need to use 'begin_apply'.
+  // If the function is a coroutine, we need to use 'begin_apply', or
+  // 'try_begin_apply' if it can throw.
   if (substFnType->isCoroutine()) {
-    assert(!substFnType->hasErrorResult());
-    auto apply =
-        SGF.B.createBeginApply(loc, fnValue, subs, argValues, ApplyOptions(),
-                               /*specializationInfo=*/nullptr,
-                               /*isolationCrossing=*/std::nullopt, argLocsRef);
-    for (auto result : apply->getAllResults())
-      rawResults.push_back(result);
+    if (!substFnType->hasErrorResult() ||
+        options.contains(ApplyFlags::DoesNotThrow)) {
+      ApplyOptions coroutineOptions;
+      if (substFnType->hasErrorResult()) {
+        coroutineOptions |= ApplyFlags::DoesNotThrow;
+      }
+      auto apply = SGF.B.createBeginApply(
+          loc, fnValue, subs, argValues, coroutineOptions,
+          /*specializationInfo=*/nullptr,
+          /*isolationCrossing=*/std::nullopt, argLocsRef);
+      for (auto result : apply->getAllResults())
+        rawResults.push_back(result);
+      return;
+    }
+
+    // The normal block takes the yields, the token and the allocation, like
+    // the results of begin_apply. The coroutine throws only before it yields,
+    // so the error block has nothing to end.
+    SILBasicBlock *normalBB = SGF.createBasicBlock();
+    SmallVector<SILType, 4> types;
+    SmallVector<ValueOwnershipKind, 4> ownerships;
+    TryBeginApplyInst::getNormalBlockArgumentTypes(SGF.F, substFnType, types,
+                                                   ownerships);
+    for (auto i : indices(types)) {
+      rawResults.push_back(normalBB->createPhiArgument(types[i], ownerships[i]));
+    }
+
+    SILBasicBlock *errorBB = SGF.getTryApplyErrorDest(
+        loc, substFnType, prevExecutor,
+        substFnConv.getSILErrorType(SGF.getTypeExpansionContext()),
+        /*suppressErrorPath=*/false);
+
+    SGF.B.createTryBeginApply(loc, fnValue, subs, argValues, normalBB, errorBB,
+                              ApplyOptions(), /*specializationInfo=*/nullptr,
+                              /*isolationCrossing=*/std::nullopt,
+                              /*normalCount=*/ProfileCounter(),
+                              /*errorCount=*/ProfileCounter(), argLocsRef);
+
+    SGF.B.emitBlock(normalBB);
     return;
   }
 
@@ -3405,7 +3438,11 @@ Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
   // A noncopyable value yielded by a single-yield function stays borrowed
   // from the coroutine for the duration of the call it's passed to.
   if (kind == StorageReferenceOperationKind::Borrow && !forceUnwrap) {
-    if (auto *apply = dyn_cast<ApplyExpr>(argExpr)) {
+    auto *callExpr = argExpr;
+    if (auto *tryExpr = dyn_cast<TryExpr>(callExpr)) {
+      callExpr = tryExpr->getSubExpr();
+    }
+    if (auto *apply = dyn_cast<ApplyExpr>(callExpr)) {
       if (getSingleYieldCallee(apply) &&
           apply->getType()->getRValueType()->isNoncopyable()) {
         return apply;
@@ -6947,8 +6984,7 @@ SILValue SILGenFunction::emitApplyWithRethrow(SILLocation loc, SILValue fn,
   return normalBB->createPhiArgument(resultType, OwnershipKind::Owned);
 }
 
-std::tuple<MultipleValueInstructionResult *, CleanupHandle, SILValue,
-           CleanupHandle>
+std::tuple<SILValue, CleanupHandle, SILValue, CleanupHandle>
 SILGenFunction::emitBeginApplyWithRethrow(SILLocation loc, SILValue fn,
                                           SILType substFnType, bool canUnwind,
                                           SubstitutionMap subs,
@@ -6959,18 +6995,54 @@ SILGenFunction::emitBeginApplyWithRethrow(SILLocation loc, SILValue fn,
   if (subs && !subs.isEffectivelyGeneric())
     subs = SubstitutionMap();
 
-  // TODO: adjust this to create try_begin_apply when appropriate.
-  assert(!substFnType.castTo<SILFunctionType>()->hasErrorResult());
+  auto silFnType = substFnType.castTo<SILFunctionType>();
+  SILValue token;
+  SILValue allocation;
+  if (!silFnType->hasErrorResult()) {
+    auto beginApply = B.createBeginApply(loc, fn, subs, args);
 
-  auto beginApply = B.createBeginApply(loc, fn, subs, args);
+    auto yieldResults = beginApply->getYieldedValues();
+    yields.append(yieldResults.begin(), yieldResults.end());
+    token = beginApply->getTokenResult();
+    allocation = beginApply->getCalleeAllocationResult();
+  } else {
+    // Witnesses and overrides of a throwing coroutine throw the same error,
+    // so the error is forwarded unchanged.
+    assert(F.getLoweredFunctionType()->hasErrorResult());
+    SILBasicBlock *normalBB = createBasicBlock();
+    SILBasicBlock *errorBB = createBasicBlock();
+    SmallVector<SILType, 4> types;
+    SmallVector<ValueOwnershipKind, 4> ownerships;
+    TryBeginApplyInst::getNormalBlockArgumentTypes(F, silFnType, types,
+                                                   ownerships);
+    for (auto i : indices(types)) {
+      normalBB->createPhiArgument(types[i], ownerships[i]);
+    }
+    auto *tryBeginApply =
+        B.createTryBeginApply(loc, fn, subs, args, normalBB, errorBB);
 
-  auto yieldResults = beginApply->getYieldedValues();
-  yields.append(yieldResults.begin(), yieldResults.end());
+    // The coroutine throws only before it yields, so there is nothing to end
+    // on the error edge.
+    B.emitBlock(errorBB);
+    {
+      SILFunctionConventions fnConv(silFnType,
+                                    SILAddressConventions::forFunction(F));
+      SILValue error = errorBB->createPhiArgument(
+          fnConv.getSILErrorType(getTypeExpansionContext()),
+          OwnershipKind::Owned);
+      Scope scope(Cleanups, CleanupLocation(loc));
+      Cleanups.emitCleanupsForReturn(CleanupLocation(loc), IsForUnwind);
+      B.createThrow(loc, error);
+    }
 
-  auto *token = beginApply->getTokenResult();
+    B.emitBlock(normalBB);
+    auto yieldArgs = tryBeginApply->getYieldedValues();
+    yields.append(yieldArgs.begin(), yieldArgs.end());
+    token = tryBeginApply->getTokenArgument();
+    allocation = tryBeginApply->getCalleeAllocationArgument();
+  }
 
   CleanupHandle deallocCleanup;
-  auto *allocation = beginApply->getCalleeAllocationResult();
   if (allocation) {
     deallocCleanup = enterDeallocStackCleanup(allocation);
   }
@@ -6981,10 +7053,10 @@ SILGenFunction::emitBeginApplyWithRethrow(SILLocation loc, SILValue fn,
   return {token, abortCleanup, allocation, deallocCleanup};
 }
 
-SILValue SILGenFunction::emitEndApplyWithRethrow(
-    SILLocation loc, MultipleValueInstructionResult *token,
-    SILValue allocation, SILType resultType) {
-  // TODO: adjust this to handle results of TryBeginApplyInst.
+SILValue SILGenFunction::emitEndApplyWithRethrow(SILLocation loc,
+                                                 SILValue token,
+                                                 SILValue allocation,
+                                                 SILType resultType) {
   assert(token->isBeginApplyToken());
 
   SILValue result = B.createEndApply(loc, token, resultType);

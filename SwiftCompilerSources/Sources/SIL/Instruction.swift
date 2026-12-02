@@ -2288,7 +2288,38 @@ final public class BeginUnpairedAccessInst : Instruction {}
 final public class EndUnpairedAccessInst : Instruction {}
 
 
-final public class BeginApplyInst : MultipleValueInstruction, FullApplySite {
+/// A begin_apply or a try_begin_apply.
+///
+/// begin_apply produces the yielded values, the token and the callee allocation as instruction results.
+/// try_begin_apply produces them as the arguments of its normal block.
+public protocol CoroutineApplySite : FullApplySite {
+  var isCalleeAllocated: Bool { get }
+
+  /// The token, which is used by the end_apply, abort_apply or end_borrow that ends the coroutine.
+  var token: Value { get }
+
+  /// The callee-allocated coroutine frame, which must be deallocated after the coroutine ends.
+  var calleeAllocation: Value? { get }
+
+  var yields: [Value] { get }
+}
+
+extension CoroutineApplySite {
+  public var endApplyUses: LazyFilterSequence<UseList> {
+    token.uses.lazy.filter { $0.isScopeEndingUse }
+  }
+
+  /// The block in which the coroutine is suspended: the parent block of a begin_apply, or the normal block of a
+  /// try_begin_apply.
+  public var suspendedBlock: BasicBlock {
+    if let tryBeginApply = self as? TryBeginApplyInst {
+      return tryBeginApply.normalBlock
+    }
+    return parentBlock
+  }
+}
+
+final public class BeginApplyInst : MultipleValueInstruction, FullApplySite, CoroutineApplySite {
   public var numArguments: Int { bridged.BeginApplyInst_numArguments() }
   public var isCalleeAllocated: Bool { bridged.BeginApplyInst_isCalleeAllocated() }
 
@@ -2304,6 +2335,8 @@ final public class BeginApplyInst : MultipleValueInstruction, FullApplySite {
     Results(inst: self, numResults: resultCount - (isCalleeAllocated ? 2 : 1))
   }
 
+  public var yields: [Value] { Array(yieldedValues) }
+
   public var isNonThrowing: Bool { bridged.BeginApplyInst_getNonThrowing() }
   public var isNonAsync: Bool { bridged.BeginApplyInst_getNonAsync() }
 
@@ -2311,15 +2344,39 @@ final public class BeginApplyInst : MultipleValueInstruction, FullApplySite {
 }
 
 final public class EndApplyInst : SingleValueInstruction, UnaryInstruction {
-  public var token: MultipleValueInstructionResult { operand.value as! MultipleValueInstructionResult }
-  public var beginApply: BeginApplyInst { token.parentInstruction as! BeginApplyInst }
+  public var token: Value { operand.value }
+  public var beginApply: any CoroutineApplySite { token.coroutineApplySite! }
 
   public override var mayCallFunction: Bool { true }
 }
 
 final public class AbortApplyInst : Instruction, UnaryInstruction {
-  public var token: MultipleValueInstructionResult { operand.value as! MultipleValueInstructionResult }
-  public var beginApply: BeginApplyInst { token.parentInstruction as! BeginApplyInst }
+  public var token: Value { operand.value }
+  public var beginApply: any CoroutineApplySite { token.coroutineApplySite! }
+}
+
+extension Value {
+  /// The begin_apply or try_begin_apply that produces this value as a yield, token or callee allocation.
+  public var coroutineApplySite: (any CoroutineApplySite)? {
+    if let result = self as? MultipleValueInstructionResult {
+      return result.parentInstruction as? BeginApplyInst
+    }
+    if let arg = self as? Argument,
+       let tryBeginApply = arg.parentBlock.singlePredecessor?.terminator as? TryBeginApplyInst,
+       tryBeginApply.normalBlock == arg.parentBlock
+    {
+      return tryBeginApply
+    }
+    return nil
+  }
+
+  /// True if this value is the token of a begin_apply or try_begin_apply.
+  public var isBeginApplyToken: Bool {
+    if let coroutine = coroutineApplySite {
+      return coroutine.token == self
+    }
+    return false
+  }
 }
 
 extension BeginApplyInst : ScopedInstruction {
@@ -2605,6 +2662,35 @@ final public class TryApplyInst : TermInst, FullApplySite {
   public var specializationInfo: ApplyInst.SpecializationInfo { bridged.TryApplyInst_getSpecializationInfo() }
 
   public override var mayCallFunction: Bool { true }
+}
+
+final public class TryBeginApplyInst : TermInst, FullApplySite, CoroutineApplySite {
+  public var numArguments: Int { bridged.TryBeginApplyInst_numArguments() }
+  public var isCalleeAllocated: Bool { bridged.TryBeginApplyInst_isCalleeAllocated() }
+
+  public var normalBlock: BasicBlock { successors[0] }
+  public var errorBlock: BasicBlock { successors[1] }
+
+  public var singleDirectResult: Value? { nil }
+  public var singleDirectErrorResult: Value? { errorBlock.arguments[0] }
+
+  private var numYields: Int { normalBlock.arguments.count - (isCalleeAllocated ? 2 : 1) }
+
+  public var token: Value { normalBlock.arguments[numYields] }
+
+  public var calleeAllocation: Value? { isCalleeAllocated ? normalBlock.arguments[numYields + 1] : nil }
+
+  public var yieldedValues: ArraySlice<Argument> { Array(normalBlock.arguments)[0..<numYields] }
+
+  public var yields: [Value] { Array(yieldedValues) }
+
+  public override var mayCallFunction: Bool { true }
+}
+
+extension TryBeginApplyInst : ScopedInstruction {
+  public var scopeEndingOperands: LazyFilterSequence<UseList> {
+    return token.uses.lazy.filter { $0.isScopeEndingUse }
+  }
 }
 
 final public class BranchInst : TermInst {

@@ -3013,6 +3013,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
   case SILInstructionKind::BeginApplyInst:
   case SILInstructionKind::PartialApplyInst:
   case SILInstructionKind::TryApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
     if (parseCallInstruction(InstLoc, Opcode, B, ResultVal))
       return true;
     break;
@@ -7565,7 +7566,8 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
                  "to not be a coroutine");
       return true;
     }
-  } else if (Opcode == SILInstructionKind::BeginApplyInst) {
+  } else if (Opcode == SILInstructionKind::BeginApplyInst ||
+             Opcode == SILInstructionKind::TryBeginApplyInst) {
     if (FTI->getCoroutineKind() != SILCoroutineKind::YieldOnce &&
         FTI->getCoroutineKind() != SILCoroutineKind::YieldOnce2) {
       P.diagnose(TypeLoc, diag::expected_sil_type_kind,
@@ -7653,7 +7655,8 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
         isNested ? *isNested : StackAllocationIsNested);
     break;
   }
-  case SILInstructionKind::TryApplyInst: {
+  case SILInstructionKind::TryApplyInst:
+  case SILInstructionKind::TryBeginApplyInst: {
     Identifier normalBBName, errorBBName;
     SourceLoc normalBBLoc, errorBBLoc;
     if (P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
@@ -7677,6 +7680,12 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
 
     SILBasicBlock *normalBB = getBBForReference(normalBBName, normalBBLoc);
     SILBasicBlock *errorBB = getBBForReference(errorBBName, errorBBLoc);
+    if (Opcode == SILInstructionKind::TryBeginApplyInst) {
+      ResultVal = B.createTryBeginApply(InstLoc, FnVal, subs, args, normalBB,
+                                        errorBB, ApplyOpts, nullptr,
+                                        isolationCrossing);
+      break;
+    }
     ResultVal = B.createTryApply(InstLoc, FnVal, subs, args, normalBB, errorBB,
                                  ApplyOpts, nullptr, isolationCrossing);
     break;

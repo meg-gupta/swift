@@ -116,7 +116,8 @@ public:
   SILInstruction *getInstruction() const {
     if (kind != StackAllocationKind::CalleeAllocatedBeginApply)
       return cast<SingleValueInstruction>(value);
-    return cast<MultipleValueInstructionResult>(value)->getParent();
+    // A try_begin_apply's allocation is an argument of its normal block.
+    return value->getDefiningInstructionOrTerminator();
   }
 
   StackAllocationIsNested_t isNested() const {

@@ -4088,7 +4088,11 @@ void CallEmission::emitYieldsToExplosion(Explosion &out) {
   assert(state == State::Emitting);
   // Emit the call site.
   auto call = emitCallSite();
+  extractYieldsToExplosion(call, out);
+}
 
+void CallEmission::extractYieldsToExplosion(llvm::CallBase *call,
+                                            Explosion &out) {
   // Pull the raw return values out.
   Explosion rawReturnValues;
   extractScalarResults(IGF, call->getType(), call, rawReturnValues);
