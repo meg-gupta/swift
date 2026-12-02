@@ -2655,20 +2655,24 @@ static FuncDecl *getAsCoroutine(std::optional<SILDeclRef> constant) {
 
 static ParameterConvention getYieldConvention(TypeConverter &TC,
                                               AbstractionPattern origType,
-                                              CanType valueType) {
+                                              CanType valueType,
+                                              bool isOwnedYield) {
   auto &tlConv =
       TC.getTypeLowering(origType, valueType, TypeExpansionContext::minimal());
-  if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv))
-    return ParameterConvention::Indirect_In_Guaranteed;
+  if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv)) {
+    return isOwnedYield ? ParameterConvention::Indirect_In
+                        : ParameterConvention::Indirect_In_Guaranteed;
+  }
   if (tlConv.isTrivial())
     return ParameterConvention::Direct_Unowned;
-  return ParameterConvention::Direct_Guaranteed;
+  return isOwnedYield ? ParameterConvention::Direct_Owned
+                      : ParameterConvention::Direct_Guaranteed;
 }
 
 static void
 destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
                               AbstractionPattern origType, CanType canValueType,
-                              bool isInOutYield,
+                              bool isInOutYield, bool isOwnedYield,
                               SmallVectorImpl<SILYieldInfo> &yields) {
   // An inout yield is yielded as a whole, even if it's a tuple.
   if (isInOutYield) {
@@ -2679,21 +2683,21 @@ destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
     return;
   }
 
-  // A borrowed tuple is yielded element by element.
+  // A borrowed or owned tuple is yielded element by element.
   if (origType.isTuple()) {
     auto valueTupleType = cast<TupleType>(canValueType);
     for (auto i : indices(valueTupleType.getElementTypes())) {
       destructureYieldsForCoroutine(
           TC, expansion, origType.getTupleElementType(i),
-          valueTupleType.getElementType(i), isInOutYield, yields);
+          valueTupleType.getElementType(i), isInOutYield, isOwnedYield, yields);
     }
     return;
   }
 
   auto loweredValueTy = TC.getLoweredType(origType, canValueType, expansion);
-  yields.push_back(
-      SILYieldInfo(loweredValueTy.getASTType(),
-                   getYieldConvention(TC, origType, canValueType)));
+  yields.push_back(SILYieldInfo(
+      loweredValueTy.getASTType(),
+      getYieldConvention(TC, origType, canValueType, isOwnedYield)));
 }
 
 ActorIsolation
@@ -2824,6 +2828,7 @@ static CanSILFunctionType getSILFunctionType(
   CanType coroutineSubstYieldType;
 
   bool isInOutYield = false;
+  bool isOwnedYield = false;
   if (auto fd = getAsCoroutine(constant)) { // Derive yield type for declaration
     auto origFd = cast<FuncDecl>(origConstant->getDecl());
     auto &ctx = origFd->getASTContext();
@@ -2842,6 +2847,7 @@ static CanSILFunctionType getSILFunctionType(
     const auto *origYL = origFd->getYields();
     assert(origYL->size() == 1 && "only support a single yield type");
     
+    isOwnedYield = origYL->front().getFlags().isOwned();
     auto origYieldType = origYL->front().getInterfaceType(origFd);
     if (auto inoutTy = origYieldType->getAs<InOutType>()) {
       isInOutYield = true;
@@ -2878,6 +2884,8 @@ static CanSILFunctionType getSILFunctionType(
     auto valueType = yieldType.getType();
     isInOutYield = yieldType.isInOut();
     assert(isInOutYield == origType.getFunctionYieldFlags(0).isInOut());
+    isOwnedYield = yieldType.getFlags().isOwned();
+    assert(isOwnedYield == origType.getFunctionYieldFlags(0).isOwned());
 
     if (reqtSubs)
       valueType = valueType.subst(*reqtSubs);
@@ -3025,7 +3033,7 @@ static CanSILFunctionType getSILFunctionType(
   if (coroutineKind != SILCoroutineKind::None) {
     destructureYieldsForCoroutine(TC, expansionContext, coroutineOrigYieldType,
                                   coroutineSubstYieldType, isInOutYield,
-                                  yields);
+                                  isOwnedYield, yields);
   }
 
   // Destructure the result tuple type.

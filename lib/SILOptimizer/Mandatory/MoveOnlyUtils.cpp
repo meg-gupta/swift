@@ -311,6 +311,11 @@ bool noncopyable::memInstMustConsume(Operand *memOper) {
   }
   case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
     return true;
+  case SILInstructionKind::YieldInst: {
+    // An @in yield hands the value to the coroutine's caller.
+    auto *yield = cast<YieldInst>(memInst);
+    return yield->getYieldInfoForOperand(*memOper).isConsumedInCaller();
+  }
   case SILInstructionKind::UnconditionalCheckedCastAddrInst: {
     auto *cast = swift::cast<UnconditionalCheckedCastAddrInst>(memInst);
     return cast->getSrc() == address && !cast->isCopy();
