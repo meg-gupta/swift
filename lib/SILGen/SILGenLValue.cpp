@@ -335,6 +335,8 @@ public:
                               LValueOptions options);
   LValue visitApplyExpr(ApplyExpr *e, SGFAccessKind accessKind,
                         LValueOptions options);
+  LValue visitSingleYieldCall(ApplyExpr *e, ConcreteDeclRef callee,
+                              SGFAccessKind accessKind, LValueOptions options);
 
   // Nodes that make up components of lvalue paths
   
@@ -842,14 +844,27 @@ static ArgumentSource prepareSelfArg(SILGenFunction &SGF, SILLocation loc,
   return SGF.prepareBaseArgForFormalAccess(loc, base, baseFormalType, function);
 }
 
-/// Project the single value a coroutine yielded. It is the result if it's an
-/// address or the access doesn't need one. Otherwise it is put in a temporary:
-/// a guaranteed value is store-borrowed, an owned value is moved and any other
+/// Project the single value a coroutine yielded. An owned value yielded @in is
+/// first moved out of the coroutine. The value is the result if it's an address
+/// or the access doesn't need one. Otherwise it is put in a temporary: a
+/// guaranteed value is store-borrowed, an owned value is moved and any other
 /// value is copied.
 static ManagedValue projectYieldedValue(SILGenFunction &SGF, SILLocation loc,
                                         ManagedValue value,
                                         SGFAccessKind accessKind,
                                         SILType rvalueType) {
+  // An owned value yielded @in is in the coroutine's storage, so move it out
+  // before the coroutine resumes.
+  if (value.getType().isAddress() && value.hasCleanup()) {
+    auto &lowering = SGF.getTypeLowering(value.getType());
+    if (!lowering.isLoadable()) {
+      auto temporary = SGF.emitTemporary(loc, lowering);
+      value.forwardInto(SGF, loc, temporary.get());
+      return temporary->getManagedAddress();
+    }
+    value = SGF.B.createLoadTake(loc, value);
+  }
+
   if (value.getType().isAddress() || !isReadAccessResultAddress(accessKind)) {
     return value;
   }
@@ -2333,6 +2348,10 @@ namespace {
     }
 
     std::optional<AccessStorage> getAccessStorage() const override {
+      // A call to a single-yield function doesn't access storage.
+      if (!Storage) {
+        return std::nullopt;
+      }
       return AccessStorage{Storage, IsSuper,
                              PeekedIndices.isNull() ? nullptr : &PeekedIndices,
                              ArgListForDiagnostics};
@@ -2431,6 +2450,46 @@ namespace {
 
     void dump(raw_ostream &OS, unsigned indent) const override {
       printBase(OS, indent, "CoroutineAccessorComponent");
+    }
+  };
+
+  /// A physical component which calls a single-yield function and projects
+  /// the value it yields. The coroutine resumes at writeback, when the
+  /// enclosing formal evaluation scope ends.
+  class CoroutineCallComponent : public PhysicalPathComponent {
+    SILDeclRef Function;
+    SubstitutionMap Subs;
+    CanType BaseFormalType;
+    PreparedArguments Args;
+
+  public:
+    CoroutineCallComponent(SILDeclRef function, SubstitutionMap subs,
+                           CanType baseFormalType, LValueTypeData typeData,
+                           PreparedArguments &&args)
+        : PhysicalPathComponent(typeData, CoroutineCallKind),
+          Function(function), Subs(subs), BaseFormalType(baseFormalType),
+          Args(std::move(args)) {}
+
+    ManagedValue project(SILGenFunction &SGF, SILLocation loc,
+                         ManagedValue base) && override {
+      assert(SGF.isInFormalEvaluationScope() &&
+             "calling a single-yield function without a writeback scope");
+
+      ArgumentSource self =
+          prepareSelfArg(SGF, loc, base, BaseFormalType, Function);
+      SmallVector<ManagedValue, 1> yields;
+      auto endApplyHandle =
+          SGF.emitCoroutineCall(loc, Function, Subs,
+                                std::move(self), std::move(Args), yields);
+      pushEndApplyWriteback(SGF, loc, endApplyHandle, getTypeData(), base);
+
+      assert(yields.size() == 1);
+      return projectYieldedValue(SGF, loc, yields[0], getAccessKind(),
+                                 getTypeOfRValue());
+    }
+
+    void dump(raw_ostream &OS, unsigned indent) const override {
+      OS.indent(indent) << "CoroutineCallComponent(" << Function << ")\n";
     }
   };
 }
@@ -3478,7 +3537,14 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
   if (e->getType()->is<LValueType>() || e->isSemanticallyInOutExpr()) {
     return visitRecInOut(*this, e, accessKind, options, orig);
   }
-  
+
+  // A call to a single-yield function accesses the value it yields.
+  if (auto *apply = dyn_cast<ApplyExpr>(e)) {
+    if (auto callee = SGF.getSingleYieldCallee(apply)) {
+      return visitSingleYieldCall(apply, callee, accessKind, options);
+    }
+  }
+
   // If the component wants an addressable base, see whether we can provide
   // one.
   if (options.TryAddressable) {
@@ -3528,8 +3594,48 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
   return lv;
 }
 
+static SGFAccessKind getBaseAccessKindForFunction(SILGenModule &SGM,
+                                                  FuncDecl *fn,
+                                                  CanType baseFormalType,
+                                                  bool forBorrowExpr);
+
+LValue SILGenLValue::visitSingleYieldCall(ApplyExpr *e, ConcreteDeclRef callee,
+                                          SGFAccessKind accessKind,
+                                          LValueOptions options) {
+  auto *fn = cast<FuncDecl>(callee.getDecl());
+  SILDeclRef function(fn, SILDeclRef::Kind::Func);
+
+  // Form the l-value for `self`, if any, the way a coroutine accessor's base
+  // is formed.
+  LValue lv;
+  CanType baseFormalType;
+  auto *fnExpr = e->getFn()->getSemanticsProvidingExpr();
+  if (auto *selfApply = dyn_cast<SelfApplyExpr>(fnExpr)) {
+    Expr *base = selfApply->getBase();
+    baseFormalType = getBaseFormalType(base);
+    lv = visitRec(base,
+                  getBaseAccessKindForFunction(SGF.SGM, fn, baseFormalType,
+                                               /*for borrow*/ false),
+                  options.forComputedBaseLValue());
+  }
+
+  // Evaluate the arguments now, as for subscript indices.
+  auto fnType = cast<FunctionType>(e->getFn()->getType()->getCanonicalType());
+  auto args = SGF.prepareArguments(e, fnType, e->getArgs());
+
+  lv.add<CoroutineCallComponent>(function, callee.getSubstitutions(),
+                                 baseFormalType,
+                                 getValueTypeData(SGF, accessKind, e),
+                                 std::move(args));
+  return lv;
+}
+
 LValue SILGenLValue::visitApplyExpr(ApplyExpr *e, SGFAccessKind accessKind,
                                     LValueOptions options) {
+  if (auto callee = SGF.getSingleYieldCallee(e)) {
+    return visitSingleYieldCall(e, callee, accessKind, options);
+  }
+
   // Some builtins serve to produce borrowable values as special cases.
   auto builtin = e->getFn()->getReferencedDecl();
   ASSERT(builtin && builtin.getDecl()->getModuleContext()->isBuiltinModule()

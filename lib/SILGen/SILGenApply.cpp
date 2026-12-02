@@ -3402,6 +3402,17 @@ Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
     argExpr = fu->getSubExpr();
   }
 
+  // A noncopyable value yielded by a single-yield function stays borrowed
+  // from the coroutine for the duration of the call it's passed to.
+  if (kind == StorageReferenceOperationKind::Borrow && !forceUnwrap) {
+    if (auto *apply = dyn_cast<ApplyExpr>(argExpr)) {
+      if (getSingleYieldCallee(apply) &&
+          apply->getType()->getRValueType()->isNoncopyable()) {
+        return apply;
+      }
+    }
+  }
+
   // If we're consuming instead, then the load _must_ have been there.
   if (kind == StorageReferenceOperationKind::Consume && !sawLoad)
     return nullptr;
@@ -7301,6 +7312,10 @@ ManagedValue SILGenFunction::emitInjectEnum(SILLocation loc,
 
 RValue SILGenFunction::emitApplyExpr(ApplyExpr *e, SGFContext c) {
   PrettyStackTraceExpr trace(getASTContext(), "silgen emitApplyExpr", e);
+  if (auto callee = getSingleYieldCallee(e)) {
+    return emitSingleYieldCall(e, callee);
+  }
+
   CallEmission emission = CallEmission::forApplyExpr(*this, e);
   return emission.apply(c);
 }
@@ -8495,6 +8510,77 @@ SILGenFunction::emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
   return emitCoroutineApply(*this, loc, std::move(callee),
                             std::move(selfValue), std::move(subscriptIndices),
                             canUnwindAccessorDeclRef(accessor), yields);
+}
+
+CleanupHandle
+SILGenFunction::emitCoroutineCall(SILLocation loc, SILDeclRef fn,
+                                  SubstitutionMap subs,
+                                  ArgumentSource &&selfValue,
+                                  PreparedArguments &&args,
+                                  SmallVectorImpl<ManagedValue> &yields) {
+  auto captureInfo = SGM.Types.getLoweredLocalCaptures(fn);
+  SGM.Types.setCaptureTypeExpansionContext(fn, SGM.M);
+  subs = SGM.Types.getSubstitutionMapWithCapturedEnvironments(fn, captureInfo,
+                                                              subs);
+  Callee callee = Callee::forDirect(*this, fn, subs, loc);
+
+  // A local function passes its captures.
+  if (!captureInfo.getCaptures().empty()) {
+    SmallVector<ManagedValue, 4> captures;
+    emitCaptures(loc, fn, CaptureEmission::ImmediateApplication, captures);
+    callee.setCaptures(std::move(captures));
+  }
+
+  // Single-yield functions always run to completion.
+  return emitCoroutineApply(*this, loc, std::move(callee),
+                            std::move(selfValue), std::move(args),
+                            /*canUnwind*/ false, yields);
+}
+
+ConcreteDeclRef SILGenFunction::getSingleYieldCallee(ApplyExpr *e) {
+  if (!isa<CallExpr>(e)) {
+    return ConcreteDeclRef();
+  }
+  auto *fnExpr = e->getFn()->getSemanticsProvidingExpr();
+  if (auto *selfApply = dyn_cast<SelfApplyExpr>(fnExpr)) {
+    fnExpr = selfApply->getFn()->getSemanticsProvidingExpr();
+  }
+  auto *ref = dyn_cast<DeclRefExpr>(fnExpr);
+  if (!ref) {
+    return ConcreteDeclRef();
+  }
+  auto *fn = dyn_cast<FuncDecl>(ref->getDecl());
+  if (!fn || !fn->isSingleYieldFunction()) {
+    return ConcreteDeclRef();
+  }
+  // FIXME: Support calls that dispatch through a witness table or vtable.
+  if (isa<ProtocolDecl>(fn->getDeclContext()) ||
+      getMethodDispatch(fn) != MethodDispatch::Static) {
+    return ConcreteDeclRef();
+  }
+  return ref->getDeclRef();
+}
+
+RValue SILGenFunction::emitSingleYieldCall(ApplyExpr *e,
+                                           ConcreteDeclRef callee) {
+  bool isOwned =
+      cast<FuncDecl>(callee.getDecl())->getSingleYield().getFlags().isOwned();
+
+  // The coroutine resumes right after this call. The projection moves an
+  // owned value out of it, and a borrowed value is copied below.
+  FormalEvaluationScope scope(*this);
+
+  LValue lv = emitLValue(e, isOwned ? SGFAccessKind::OwnedObjectRead
+                                    : SGFAccessKind::BorrowedObjectRead);
+  ManagedValue value = emitRawProjectedLValue(e, std::move(lv));
+
+  // A borrowed value can't outlive the coroutine, which may resume before the
+  // value's last use, so copy it.
+  if (!isOwned) {
+    value = value.copy(*this, e);
+  }
+
+  return RValue(*this, e, value);
 }
 
 ManagedValue SILGenFunction::emitBorrowMutateAccessor(

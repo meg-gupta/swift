@@ -92,3 +92,155 @@ struct Resource: ~Copyable {
 func makeResource(_ name: String) -> yield Resource {
   yield Resource(name: name)
 }
+
+func useString(_ s: String) {}
+func consumeString(_ s: consuming String) {}
+func increment(_ x: inout Int) {}
+
+struct Counter {
+  var text: String
+  var value: Int
+
+  func ownedText() -> yield String {
+    yield text
+  }
+
+  func borrowedText() -> yield borrow String {
+    yield text
+  }
+
+  mutating func mutableValue() -> yield inout Int {
+    yield &value
+  }
+}
+
+// A copyable borrowed value is copied, so the coroutine resumes before the
+// callee runs.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy20testBorrowedArgumentyyAA7CounterVF : $@convention(thin) (@guaranteed Counter) -> () {
+// CHECK:       bb0([[C:%.*]] : @guaranteed $Counter):
+// CHECK-NEXT:    debug_value [[C]]
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[FN:%.*]] = function_ref @$s2sy7CounterV12borrowedTextySSXyyF
+// CHECK-NEXT:    ([[TEXT:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[FN]]([[C]])
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[TEXT]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[USE:%.*]] = function_ref @$s2sy9useStringyySSF
+// CHECK-NEXT:    apply [[USE]]([[COPY]])
+// CHECK-NEXT:    destroy_value [[COPY]]
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-LABEL: } // end sil function '$s2sy20testBorrowedArgumentyyAA7CounterVF'
+func testBorrowedArgument(_ c: Counter) {
+  useString(c.borrowedText())
+}
+
+// The caller owns an owned yield, so it's forwarded without a copy.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy17testOwnedArgumentyyAA7CounterVF : $@convention(thin) (@guaranteed Counter) -> () {
+// CHECK:       bb0([[C:%.*]] : @guaranteed $Counter):
+// CHECK-NEXT:    debug_value [[C]]
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[FN:%.*]] = function_ref @$s2sy7CounterV9ownedTextySSnXyyF
+// CHECK-NEXT:    ([[TEXT:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[FN]]([[C]])
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[CONSUME:%.*]] = function_ref @$s2sy13consumeStringyySSnF
+// CHECK-NEXT:    apply [[CONSUME]]([[TEXT]])
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-LABEL: } // end sil function '$s2sy17testOwnedArgumentyyAA7CounterVF'
+func testOwnedArgument(_ c: Counter) {
+  consumeString(c.ownedText())
+}
+
+// The access to `c` and the coroutine last across the inout call.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy17testInOutArgumentyyAA7CounterVzF : $@convention(thin) (@inout Counter) -> () {
+// CHECK:       bb0([[C:%.*]] : $*Counter):
+// CHECK-NEXT:    debug_value [[C]]
+// CHECK-NEXT:    [[ACCESS:%.*]] = begin_access [modify] [unknown] [[C]]
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[FN:%.*]] = function_ref @$s2sy7CounterV12mutableValueySizXyyF
+// CHECK-NEXT:    ([[VALUE:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[FN]]([[ACCESS]])
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[INCREMENT:%.*]] = function_ref @$s2sy9incrementyySizF
+// CHECK-NEXT:    apply [[INCREMENT]]([[VALUE]])
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-LABEL: } // end sil function '$s2sy17testInOutArgumentyyAA7CounterVzF'
+func testInOutArgument(_ c: inout Counter) {
+  increment(&c.mutableValue())
+}
+
+struct Row: ~Copyable {
+  var count: Int
+}
+
+struct Table: ~Copyable {
+  var row: Row
+
+  borrowing func borrowedRow() -> yield borrow Row {
+    yield row
+  }
+}
+
+func useRow(_ r: borrowing Row) {}
+
+// A noncopyable borrowed value stays borrowed across the call.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy21testNoncopyableBorrowyyAA5TableVF : $@convention(thin) (@guaranteed Table) -> () {
+// CHECK:         ([[ROW:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply {{%.*}}({{%.*}}) : $@yield_once_2 @convention(method) (@guaranteed Table) -> @yields @guaranteed Row
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[ROW]]
+// CHECK-NEXT:    [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[COPY]]
+// CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[MARK]]
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[USE:%.*]] = function_ref @$s2sy6useRowyyAA0C0VF
+// CHECK-NEXT:    apply [[USE]]([[BORROW]])
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[MARK]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-LABEL: } // end sil function '$s2sy21testNoncopyableBorrowyyAA5TableVF'
+func testNoncopyableBorrow(_ t: borrowing Table) {
+  useRow(t.borrowedRow())
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy11testGenericyySSF : $@convention(thin) (@guaranteed String) -> () {
+// CHECK:         [[FN:%.*]] = function_ref @$s2sy12ownedGenericyyxnXyxlF
+// CHECK-NEXT:    ([[ADDR:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[FN]]<String>({{%.*}})
+// CHECK-NEXT:    [[VALUE:%.*]] = load [take] [[ADDR]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[USE:%.*]] = function_ref @$s2sy9useStringyySSF
+// CHECK-NEXT:    apply [[USE]]([[VALUE]])
+// CHECK-NEXT:    destroy_value [[VALUE]]
+// CHECK-LABEL: } // end sil function '$s2sy11testGenericyySSF'
+func testGeneric(_ s: String) {
+  useString(ownedGeneric(s))
+}
+
+// A local function passes its captures.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy9testLocalyySSF : $@convention(thin) (@guaranteed String) -> () {
+// CHECK:       bb0([[S:%.*]] : @guaranteed $String):
+// CHECK-NEXT:    debug_value [[S]]
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[FN:%.*]] = function_ref @$s2sy9testLocalyySSF5localL_ySSXyyF
+// CHECK-NEXT:    ([[VALUE:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[FN]]([[S]])
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[VALUE]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-LABEL: } // end sil function '$s2sy9testLocalyySSF'
+func testLocal(_ s: String) {
+  func local() -> yield borrow String {
+    yield s
+  }
+  useString(local())
+}
+
+// The coroutine resumes before the conditional's scope ends.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy11testTernaryySSAA7CounterV_SbtF : $@convention(thin) (@guaranteed Counter, Bool) -> @owned String {
+// CHECK:         ([[TEXT:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply {{%.*}}({{%.*}}) : $@yield_once_2 @convention(method) (@guaranteed Counter) -> @yields @guaranteed String
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[TEXT]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    br [[JOIN:bb[0-9]+]]([[COPY]])
+// CHECK-LABEL: } // end sil function '$s2sy11testTernaryySSAA7CounterV_SbtF'
+func testTernary(_ c: Counter, _ flag: Bool) -> String {
+  return flag ? c.borrowedText() : ""
+}
