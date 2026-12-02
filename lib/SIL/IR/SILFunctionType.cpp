@@ -2657,6 +2657,7 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
                                          TypeExpansionContext expansion,
                                          AbstractionPattern origType,
                                          CanType valueType,
+                                         bool isOwnedYield,
                                          SmallVectorImpl<SILYieldInfo> &yields){
   // Recursively destructure tuples.
   if (origType.isTuple()) {
@@ -2665,7 +2666,7 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
       auto origEltType = origType.getTupleElementType(i);
       auto valueEltType = valueTupleType.getElementType(i);
       destructureYieldsForReadAccessor(TC, expansion, origEltType, valueEltType,
-                                       yields);
+                                       isOwnedYield, yields);
     }
     return;
   }
@@ -2676,11 +2677,14 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
   auto &tl =
       TC.getTypeLowering(origType, valueType, expansion);
   auto convention = [&] {
-    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv))
-      return ParameterConvention::Indirect_In_Guaranteed;
+    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv)) {
+      return isOwnedYield ? ParameterConvention::Indirect_In
+                          : ParameterConvention::Indirect_In_Guaranteed;
+    }
     if (tlConv.isTrivial())
       return ParameterConvention::Direct_Unowned;
-    return ParameterConvention::Direct_Guaranteed;
+    return isOwnedYield ? ParameterConvention::Direct_Owned
+                        : ParameterConvention::Direct_Guaranteed;
   }();
   
   yields.push_back(SILYieldInfo(tl.getLoweredType().getASTType(),
@@ -2690,7 +2694,7 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
 static void
 destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
                               AbstractionPattern origType, CanType canValueType,
-                              bool isInOutYield,
+                              bool isInOutYield, bool isOwnedYield,
                               SmallVectorImpl<SILYieldInfo> &yields) {
   // 'modify' yields an inout of the target type.
   if (isInOutYield) {
@@ -2699,10 +2703,10 @@ destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
     yields.push_back(SILYieldInfo(loweredValueTy.getASTType(),
                                   ParameterConvention::Indirect_Inout));
   } else {
-    // 'read' yields a borrowed value of the target type, destructuring
-    // tuples as necessary.
+    // 'read' yields a borrowed value of the target type, and `yield T` an
+    // owned one, destructuring tuples as necessary.
     destructureYieldsForReadAccessor(TC, expansion, origType, canValueType,
-                                     yields);
+                                     isOwnedYield, yields);
   }
 }
 
@@ -2834,6 +2838,7 @@ static CanSILFunctionType getSILFunctionType(
   CanType coroutineSubstYieldType;
 
   bool isInOutYield = false;
+  bool isOwnedYield = false;
   if (auto fd = getAsCoroutine(constant)) { // Derive yield type for declaration
     auto origFd = cast<FuncDecl>(origConstant->getDecl());
     auto &ctx = origFd->getASTContext();
@@ -2852,6 +2857,7 @@ static CanSILFunctionType getSILFunctionType(
     const auto *origYL = origFd->getYields();
     assert(origYL->size() == 1 && "only support a single yield type");
     
+    isOwnedYield = origYL->front().getFlags().isOwned();
     auto origYieldType = origYL->front().getInterfaceType(origFd);
     if (auto inoutTy = origYieldType->getAs<InOutType>()) {
       isInOutYield = true;
@@ -2888,6 +2894,8 @@ static CanSILFunctionType getSILFunctionType(
     auto valueType = yieldType.getType();
     isInOutYield = yieldType.isInOut();
     assert(isInOutYield == origType.getFunctionYieldFlags(0).isInOut());
+    isOwnedYield = yieldType.getFlags().isOwned();
+    assert(isOwnedYield == origType.getFunctionYieldFlags(0).isOwned());
 
     if (reqtSubs)
       valueType = valueType.subst(*reqtSubs);
@@ -3035,7 +3043,7 @@ static CanSILFunctionType getSILFunctionType(
   if (coroutineKind != SILCoroutineKind::None) {
     destructureYieldsForCoroutine(TC, expansionContext, coroutineOrigYieldType,
                                   coroutineSubstYieldType, isInOutYield,
-                                  yields);
+                                  isOwnedYield, yields);
   }
 
   // Destructure the result tuple type.
