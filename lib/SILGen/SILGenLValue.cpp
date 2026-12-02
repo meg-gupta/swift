@@ -26,6 +26,7 @@
 #include "SILGen.h"
 #include "SILGenFunction.h"
 #include "Scope.h"
+#include "StorageRefResult.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsCommon.h"
@@ -2459,6 +2460,37 @@ namespace {
       printBase(OS, indent, "CoroutineAccessorComponent");
     }
   };
+
+  /// A physical component which calls a single-yield function and projects
+  /// the value it yields.
+  class CoroutineFunctionCallComponent : public PhysicalPathComponent {
+    BeginSingleYieldCall BeginCall;
+
+  public:
+    CoroutineFunctionCallComponent(SILGenFunction &SGF, LValueTypeData typeData,
+                                   ApplyExpr *call)
+        : PhysicalPathComponent(typeData, CoroutineFunctionCallKind),
+          BeginCall(SGF.prepareSingleYieldCall(call)) {}
+
+    ManagedValue project(SILGenFunction &SGF, SILLocation loc,
+                         ManagedValue base) && override {
+      ASSERT(!base && "a single-yield call is the root of its l-value");
+      ASSERT(SGF.isInFormalEvaluationScope() &&
+             "calling a single-yield function without a writeback scope");
+
+      SmallVector<ManagedValue, 1> yields;
+      auto endApplyHandle = BeginCall(yields);
+      pushEndApplyWriteback(SGF, loc, endApplyHandle, getTypeData());
+
+      ASSERT(yields.size() == 1);
+      return projectYieldedValue(SGF, loc, yields[0], getAccessKind(),
+                                 getTypeOfRValue());
+    }
+
+    void dump(raw_ostream &OS, unsigned indent) const override {
+      OS.indent(indent) << "CoroutineFunctionCallComponent\n";
+    }
+  };
 }
 
 namespace {
@@ -3505,6 +3537,15 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
     return visitRecInOut(*this, e, accessKind, options, orig);
   }
   
+  // A call that yields a noncopyable value borrowed or inout is the root of
+  // the l-value. The value can't be copied out, so the coroutine stays
+  // suspended until the access ends.
+  if (auto *apply = dyn_cast<ApplyExpr>(e)) {
+    if (StorageRefResult::isNoncopyableBorrowOrInoutSingleYieldCall(apply)) {
+      return visitApplyExpr(apply, accessKind, options);
+    }
+  }
+
   // If the component wants an addressable base, see whether we can provide
   // one.
   if (options.TryAddressable) {
@@ -3556,6 +3597,15 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
 
 LValue SILGenLValue::visitApplyExpr(ApplyExpr *e, SGFAccessKind accessKind,
                                     LValueOptions options) {
+  // Evaluate a single-yield call's `self` and arguments now, as for subscript
+  // indices. Their formal accesses begin with the call.
+  if (SGF.isSingleYieldCall(e)) {
+    LValue lv;
+    lv.add<CoroutineFunctionCallComponent>(
+        SGF, getValueTypeData(SGF, accessKind, e), e);
+    return lv;
+  }
+
   // Some builtins serve to produce borrowable values as special cases.
   auto builtin = e->getFn()->getReferencedDecl();
   ASSERT(builtin && builtin.getDecl()->getModuleContext()->isBuiltinModule()

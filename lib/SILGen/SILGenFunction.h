@@ -28,6 +28,7 @@
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILType.h"
+#include "llvm/ADT/FunctionExtras.h"
 
 namespace swift {
 
@@ -53,6 +54,12 @@ using ResultPlanPtr = std::unique_ptr<ResultPlan>;
 class ArgumentScope;
 class Scope;
 class ExecutorBreadcrumb;
+
+/// Begins a call to a single-yield function whose arguments are already
+/// evaluated: begins their formal accesses and the coroutine, fills in the
+/// yields and returns the cleanup that resumes the coroutine.
+using BeginSingleYieldCall =
+    llvm::unique_function<CleanupHandle(SmallVectorImpl<ManagedValue> &)>;
 
 struct LValueOptions {
   bool IsNonAccessing = false;
@@ -2189,6 +2196,14 @@ public:
                                       PreparedArguments &&optionalSubscripts,
                                       SmallVectorImpl<ManagedValue> &yields,
                                       bool isOnSelfParameter);
+
+  /// Whether \p e is a call to a single-yield function.
+  bool isSingleYieldCall(ApplyExpr *e);
+
+  /// Evaluate the callee, `self` and arguments of the single-yield call \p e.
+  /// Inout arguments, and borrows and consumes of storage, are only formally
+  /// evaluated: their accesses begin with the call.
+  BeginSingleYieldCall prepareSingleYieldCall(ApplyExpr *e);
 
   ManagedValue emitBorrowMutateAccessor(SILLocation loc, SILDeclRef accessor,
                                         SubstitutionMap substitutions,
