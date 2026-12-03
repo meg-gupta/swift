@@ -4974,7 +4974,7 @@ void PrintAST::visitFuncDecl(FuncDecl *decl) {
       });
 
     if (decl->isSingleYieldFunction()) {
-      auto yield = decl->getSingleYieldType();
+      auto yield = decl->getSingleYield();
       Printer.printStructurePre(PrintStructureKind::CoroutineYieldsTypes);
       SWIFT_DEFER {
         Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);

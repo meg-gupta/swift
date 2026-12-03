@@ -9180,7 +9180,7 @@ public:
 
   bool isSingleYieldFunction() const;
 
-  AnyFunctionType::Yield getSingleYieldType() const;
+  AnyFunctionType::Yield getSingleYield() const;
 
   /// Returns the result interface type of this function if it has already been
   /// computed, otherwise `nullopt`. This should only be used for dumping.
