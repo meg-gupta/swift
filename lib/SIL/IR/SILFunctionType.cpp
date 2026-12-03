@@ -2653,38 +2653,16 @@ static FuncDecl *getAsCoroutine(std::optional<SILDeclRef> constant) {
   return fd;
 }
 
-static void destructureYieldsForReadAccessor(TypeConverter &TC,
-                                         TypeExpansionContext expansion,
-                                         AbstractionPattern origType,
-                                         CanType valueType,
-                                         SmallVectorImpl<SILYieldInfo> &yields){
-  // Recursively destructure tuples.
-  if (origType.isTuple()) {
-    auto valueTupleType = cast<TupleType>(valueType);
-    for (auto i : indices(valueTupleType.getElementTypes())) {
-      auto origEltType = origType.getTupleElementType(i);
-      auto valueEltType = valueTupleType.getElementType(i);
-      destructureYieldsForReadAccessor(TC, expansion, origEltType, valueEltType,
-                                       yields);
-    }
-    return;
-  }
-
+static ParameterConvention getYieldConvention(TypeConverter &TC,
+                                              AbstractionPattern origType,
+                                              CanType valueType) {
   auto &tlConv =
-      TC.getTypeLowering(origType, valueType,
-                         TypeExpansionContext::minimal());
-  auto &tl =
-      TC.getTypeLowering(origType, valueType, expansion);
-  auto convention = [&] {
-    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv))
-      return ParameterConvention::Indirect_In_Guaranteed;
-    if (tlConv.isTrivial())
-      return ParameterConvention::Direct_Unowned;
-    return ParameterConvention::Direct_Guaranteed;
-  }();
-  
-  yields.push_back(SILYieldInfo(tl.getLoweredType().getASTType(),
-                                convention));
+      TC.getTypeLowering(origType, valueType, TypeExpansionContext::minimal());
+  if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv))
+    return ParameterConvention::Indirect_In_Guaranteed;
+  if (tlConv.isTrivial())
+    return ParameterConvention::Direct_Unowned;
+  return ParameterConvention::Direct_Guaranteed;
 }
 
 static void
@@ -2692,18 +2670,30 @@ destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
                               AbstractionPattern origType, CanType canValueType,
                               bool isInOutYield,
                               SmallVectorImpl<SILYieldInfo> &yields) {
-  // 'modify' yields an inout of the target type.
+  // An inout yield is yielded as a whole, even if it's a tuple.
   if (isInOutYield) {
     auto loweredValueTy =
         TC.getLoweredType(origType, canValueType, expansion);
     yields.push_back(SILYieldInfo(loweredValueTy.getASTType(),
                                   ParameterConvention::Indirect_Inout));
-  } else {
-    // 'read' yields a borrowed value of the target type, destructuring
-    // tuples as necessary.
-    destructureYieldsForReadAccessor(TC, expansion, origType, canValueType,
-                                     yields);
+    return;
   }
+
+  // A borrowed tuple is yielded element by element.
+  if (origType.isTuple()) {
+    auto valueTupleType = cast<TupleType>(canValueType);
+    for (auto i : indices(valueTupleType.getElementTypes())) {
+      destructureYieldsForCoroutine(
+          TC, expansion, origType.getTupleElementType(i),
+          valueTupleType.getElementType(i), isInOutYield, yields);
+    }
+    return;
+  }
+
+  auto loweredValueTy = TC.getLoweredType(origType, canValueType, expansion);
+  yields.push_back(
+      SILYieldInfo(loweredValueTy.getASTType(),
+                   getYieldConvention(TC, origType, canValueType)));
 }
 
 ActorIsolation
