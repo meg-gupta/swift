@@ -12824,7 +12824,7 @@ bool FuncDecl::isSingleYieldFunction() const {
   return yields && yields->getKind() == YieldListKind::YieldResult;
 }
 
-AnyFunctionType::Yield FuncDecl::getSingleYieldType() const {
+AnyFunctionType::Yield FuncDecl::getSingleYield() const {
   ASSERT(isSingleYieldFunction());
   SmallVector<AnyFunctionType::Yield, 1> yields;
   getYieldInterfaceTypes(yields);
