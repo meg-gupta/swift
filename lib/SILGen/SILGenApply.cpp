@@ -5469,6 +5469,15 @@ class CallEmission {
   std::optional<CallSite> selfArg;
   std::optional<CallSite> callSite;
 
+  /// The arguments of a call, evaluated up to their formal accesses.
+  struct EvaluatedArguments {
+    SmallVector<SmallVector<ManagedValue, 4>, 2> args;
+    SmallVector<DelayedArgument, 2> delayedArgs;
+    ApplyOptions options;
+    std::optional<SILLocation> loc;
+  };
+  std::optional<EvaluatedArguments> preparedArgs;
+
   Callee callee;
   FormalEvaluationScope initialWritebackScope;
   std::optional<ActorIsolation> implicitActorHopTarget;
@@ -5550,6 +5559,13 @@ public:
 
   CleanupHandle applyCoroutine(SmallVectorImpl<ManagedValue> &yields);
 
+  /// Evaluate the arguments of a coroutine call, but leave their formal
+  /// accesses for applyPreparedCoroutine.
+  void prepareCoroutine();
+
+  /// Begin the formal accesses of the arguments and begin the coroutine.
+  CleanupHandle applyPreparedCoroutine(SmallVectorImpl<ManagedValue> &yields);
+
   ManagedValue applyBorrowMutateAccessor();
 
   RValue apply(SGFContext C = SGFContext()) {
@@ -5590,6 +5606,19 @@ private:
       ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
       const ForeignInfo &foreign, SmallVectorImpl<ManagedValue> &uncurriedArgs,
       std::optional<SILLocation> &uncurriedLoc);
+
+  /// The first half of emitArgumentsForNormalApply: evaluate the arguments,
+  /// up to their formal accesses.
+  EvaluatedArguments
+  evaluateArguments(AbstractionPattern origFormalType,
+                    CanSILFunctionType substFnType,
+                    ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
+                    const ForeignInfo &foreign);
+
+  /// The second half: begin the formal accesses and uncurry the arguments.
+  void finishArguments(EvaluatedArguments &&evaluated,
+                       const ForeignInfo &foreign,
+                       SmallVectorImpl<ManagedValue> &uncurriedArgs);
 
   RValue
   applySpecializedEmitter(SpecializedEmitter &specializedEmitter, SGFContext C);
@@ -5671,20 +5700,34 @@ public:
 
 CleanupHandle
 CallEmission::applyCoroutine(SmallVectorImpl<ManagedValue> &yields) {
+  prepareCoroutine();
+  return applyPreparedCoroutine(yields);
+}
+
+void CallEmission::prepareCoroutine() {
   auto origFormalType = callee.getOrigFormalType();
 
   // Get the callee type information.
   auto calleeTypeInfo = callee.getTypeInfo(SGF);
 
-  SmallVector<ManagedValue, 4> uncurriedArgs;
-  std::optional<SILLocation> uncurriedLoc;
-
   // Evaluate the arguments.
-  ApplyOptions options = emitArgumentsForNormalApply(
-      origFormalType, calleeTypeInfo.substFnType,
-      origFormalType.getLifetimeDependencies(),
-      calleeTypeInfo.foreign, uncurriedArgs,
-      uncurriedLoc);
+  preparedArgs = evaluateArguments(origFormalType, calleeTypeInfo.substFnType,
+                                   origFormalType.getLifetimeDependencies(),
+                                   calleeTypeInfo.foreign);
+}
+
+CleanupHandle
+CallEmission::applyPreparedCoroutine(SmallVectorImpl<ManagedValue> &yields) {
+  auto calleeTypeInfo = callee.getTypeInfo(SGF);
+
+  SmallVector<ManagedValue, 4> uncurriedArgs;
+  std::optional<SILLocation> uncurriedLoc = preparedArgs->loc;
+  ApplyOptions options = preparedArgs->options;
+
+  // Begin the formal accesses of the arguments.
+  finishArguments(std::move(*preparedArgs), calleeTypeInfo.foreign,
+                  uncurriedArgs);
+  preparedArgs.reset();
 
   // Now evaluate the callee.
   std::optional<ManagedValue> borrowedSelf;
@@ -6218,10 +6261,22 @@ ApplyOptions CallEmission::emitArgumentsForNormalApply(
     ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
     const ForeignInfo &foreign, SmallVectorImpl<ManagedValue> &uncurriedArgs,
     std::optional<SILLocation> &uncurriedLoc) {
-  ApplyOptions options;
+  auto evaluated = evaluateArguments(origFormalType, substFnType,
+                                     lifetimeDependencies, foreign);
+  auto options = evaluated.options;
+  uncurriedLoc = evaluated.loc;
+  finishArguments(std::move(evaluated), foreign, uncurriedArgs);
+  return options;
+}
 
-  SmallVector<SmallVector<ManagedValue, 4>, 2> args;
-  SmallVector<DelayedArgument, 2> delayedArgs;
+CallEmission::EvaluatedArguments CallEmission::evaluateArguments(
+    AbstractionPattern origFormalType, CanSILFunctionType substFnType,
+    ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
+    const ForeignInfo &foreign) {
+  EvaluatedArguments evaluated;
+  auto &options = evaluated.options;
+  auto &args = evaluated.args;
+  auto &delayedArgs = evaluated.delayedArgs;
 
   args.reserve(selfArg.has_value() ? 2 : 1);
   {
@@ -6303,7 +6358,15 @@ ApplyOptions CallEmission::emitArgumentsForNormalApply(
         SGF.B.convertToImplicitActor(callSite->Loc, erasedActor));
   }
 
-  uncurriedLoc = callSite->Loc;
+  evaluated.loc = callSite->Loc;
+  return evaluated;
+}
+
+void CallEmission::finishArguments(
+    EvaluatedArguments &&evaluated, const ForeignInfo &foreign,
+    SmallVectorImpl<ManagedValue> &uncurriedArgs) {
+  auto &args = evaluated.args;
+  auto &delayedArgs = evaluated.delayedArgs;
 
   // Emit any delayed arguments: formal accesses to inout arguments, etc.
   if (!delayedArgs.empty()) {
@@ -6322,8 +6385,6 @@ ApplyOptions CallEmission::emitArgumentsForNormalApply(
                        uncurriedArgs.end() - 1, uncurriedArgs.end());
     uncurriedArgs[foreign.self.getSelfIndex()] = selfArg;
   }
-
-  return options;
 }
 
 CallEmission CallEmission::forApplyExpr(SILGenFunction &SGF, ApplyExpr *e) {
