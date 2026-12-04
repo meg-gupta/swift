@@ -8444,6 +8444,40 @@ bool SILGenFunction::canUnwindAccessorDeclRef(SILDeclRef accessorRef) {
   return false;
 }
 
+/// Begin applying \p callee, a coroutine, within the current formal evaluation
+/// scope. Fills in \p yields and returns the cleanup that ends the coroutine.
+static CleanupHandle emitCoroutineApply(SILGenFunction &SGF, SILLocation loc,
+                                        Callee &&callee,
+                                        ArgumentSource &&selfValue,
+                                        PreparedArguments &&args,
+                                        bool canUnwind,
+                                        SmallVectorImpl<ManagedValue> &yields) {
+  // We're already in a full formal-evaluation scope.
+  // Make a dead writeback scope; applyCoroutine won't try to pop this.
+  FormalEvaluationScope writebackScope(SGF);
+  writebackScope.pop();
+
+  bool hasSelf = (bool)selfValue;
+  CanAnyFunctionType fnType = callee.getSubstFormalType();
+
+  CallEmission emission(SGF, std::move(callee), std::move(writebackScope));
+  // Self ->
+  if (hasSelf) {
+    emission.addSelfParam(loc, std::move(selfValue), fnType.getParams()[0]);
+    fnType = cast<AnyFunctionType>(fnType.getResult());
+  }
+  // Arguments, or () if none.
+  if (args.isNull()) {
+    args.emplace({});
+  }
+
+  emission.addCallSite(loc, std::move(args));
+
+  emission.setCanUnwind(canUnwind);
+
+  return emission.applyCoroutine(yields);
+}
+
 CleanupHandle
 SILGenFunction::emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
                                       SubstitutionMap substitutions,
@@ -8458,32 +8492,9 @@ SILGenFunction::emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
                                        isSuper, isDirectUse,
                                        isOnSelfParameter);
 
-  // We're already in a full formal-evaluation scope.
-  // Make a dead writeback scope; applyCoroutine won't try to pop this.
-  FormalEvaluationScope writebackScope(*this);
-  writebackScope.pop();
-
-  bool hasSelf = (bool)selfValue;
-  CanAnyFunctionType accessType = callee.getSubstFormalType();
-
-  CallEmission emission(*this, std::move(callee), std::move(writebackScope));
-  // Self ->
-  if (hasSelf) {
-    emission.addSelfParam(loc, std::move(selfValue),
-                          accessType.getParams()[0]);
-    accessType = cast<AnyFunctionType>(accessType.getResult());
-  }
-  // Index or () if none.
-  if (subscriptIndices.isNull())
-    subscriptIndices.emplace({});
-
-  emission.addCallSite(loc, std::move(subscriptIndices));
-
-  emission.setCanUnwind(canUnwindAccessorDeclRef(accessor));
-
-  auto endApplyHandle = emission.applyCoroutine(yields);
-
-  return endApplyHandle;
+  return emitCoroutineApply(*this, loc, std::move(callee),
+                            std::move(selfValue), std::move(subscriptIndices),
+                            canUnwindAccessorDeclRef(accessor), yields);
 }
 
 ManagedValue SILGenFunction::emitBorrowMutateAccessor(

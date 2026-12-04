@@ -824,6 +824,54 @@ static void copyBorrowedYieldsIntoTemporary(SILGenFunction &SGF,
   init->finishInitialization(SGF);
 }
 
+/// Prepare `base` as the `self` argument of a call to `function`. A consumed
+/// noncopyable `self` that is already +1 is moved instead of being borrowed and
+/// copied later.
+static ArgumentSource prepareSelfArg(SILGenFunction &SGF, SILLocation loc,
+                                     ManagedValue base, CanType baseFormalType,
+                                     SILDeclRef function) {
+  if (!base) {
+    return ArgumentSource();
+  }
+  auto selfParam = SGF.SGM.Types.getConstantSelfParameter(
+      SGF.getTypeExpansionContext(), function);
+  if (selfParam.isConsumedInCaller() && base.isPlusOne(SGF) &&
+      base.getType().isMoveOnly()) {
+    return SGF.prepareBaseArg(loc, base, baseFormalType, function);
+  }
+  return SGF.prepareBaseArgForFormalAccess(loc, base, baseFormalType, function);
+}
+
+/// Project the single value a coroutine yielded. It is the result if it's an
+/// address or the access doesn't need one. Otherwise it is put in a temporary:
+/// a guaranteed value is store-borrowed, an owned value is moved and any other
+/// value is copied.
+static ManagedValue projectYieldedValue(SILGenFunction &SGF, SILLocation loc,
+                                        ManagedValue value,
+                                        SGFAccessKind accessKind,
+                                        SILType rvalueType) {
+  if (value.getType().isAddress() || !isReadAccessResultAddress(accessKind)) {
+    return value;
+  }
+
+  if (value.getOwnershipKind() == OwnershipKind::Guaranteed) {
+    SILValue alloc = SGF.emitTemporaryAllocation(loc, rvalueType);
+    if (alloc->getType().isMoveOnly()) {
+      alloc = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+          loc, alloc,
+          MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
+    }
+    return SGF.B.createFormalAccessStoreBorrow(loc, value, alloc);
+  }
+
+  auto temporary =
+      SGF.emitFormalAccessTemporary(loc, SGF.getTypeLowering(rvalueType));
+  temporary->copyOrInitValueInto(SGF, loc, value,
+                                 /*isInit*/ value.hasCleanup());
+  temporary->finishInitialization(SGF);
+  return temporary->getManagedAddress();
+}
+
 namespace {
   class RefElementComponent : public PhysicalPathComponent {
     VarDecl *Field;
@@ -1546,22 +1594,7 @@ namespace {
                         ManagedValue base, SILDeclRef accessor) &&
     {
       AccessorArgs result;
-      if (base) {
-        auto selfParam = SGF.SGM.Types.getConstantSelfParameter(SGF.getTypeExpansionContext(), accessor);
-        
-        // If this is a consuming accessor and the value is already +1, move it directly
-        // instead of making base a borrow and copying later.
-        bool shouldMoveDirectly = selfParam.isConsumedInCaller()
-                                  && base.isPlusOne(SGF)
-                                  && base.getType().isMoveOnly();
-        
-        if (shouldMoveDirectly) {
-          result.base = SGF.prepareBaseArg(loc, base, BaseFormalType, accessor);
-        } else {
-          result.base = SGF.prepareBaseArgForFormalAccess(
-              loc, base, BaseFormalType, accessor);
-        }
-      }
+      result.base = prepareSelfArg(SGF, loc, base, BaseFormalType, accessor);
 
       if (!Indices.isNull())
         result.Indices = std::move(Indices);
@@ -2376,30 +2409,13 @@ namespace {
 
       // 'read' returns a borrowed r-value, which might or might not be
       // an address of the right type.
-
-      // Use the yield value directly if it's the right type.
       if (!getOrigFormalType().isTuple()) {
         assert(yields.size() == 1);
-        auto value = yields[0];
-        if (value.getType().isAddress() ||
-            !isReadAccessResultAddress(getAccessKind()))
-          return value;
-
-        // If we have a guaranteed object and our read access result requires an
-        // address, store it using a store_borrow.
-        if (value.getType().isObject() &&
-            value.getOwnershipKind() == OwnershipKind::Guaranteed) {
-          SILValue alloc = SGF.emitTemporaryAllocation(loc, getTypeOfRValue());
-          if (alloc->getType().isMoveOnly())
-            alloc = SGF.B.createMarkUnresolvedNonCopyableValueInst(
-                loc, alloc,
-                MarkUnresolvedNonCopyableValueInst::CheckKind::
-                    NoConsumeOrAssign);
-          return SGF.B.createFormalAccessStoreBorrow(loc, value, alloc);
-        }
+        return projectYieldedValue(SGF, loc, yields[0], getAccessKind(),
+                                   getTypeOfRValue());
       }
 
-      // Otherwise, we need to make a temporary.
+      // A tuple is yielded element by element, so collect it in a temporary.
       // TODO: This needs to be changed to use actual store_borrows. Noncopyable
       // types do not support tuples today, so we can avoid this for now.
       // TODO: build a scalar tuple if possible.
