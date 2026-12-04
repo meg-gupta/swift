@@ -2113,17 +2113,16 @@ public:
   CanFunctionType prepareStorageType(ValueDecl *decl, SubstitutionMap subs);
 
   /// Evaluate and associate arguments with their expressions.
-  PreparedArguments prepareIndices(SILLocation loc, CanFunctionType substFnType,
-                                   AccessStrategy strategy,
-                                   ArgumentList *argList);
+  PreparedArguments prepareArguments(SILLocation loc,
+                                     CanFunctionType substFnType,
+                                     ArgumentList *argList);
 
-  ArgumentSource prepareAccessorBaseArg(SILLocation loc, ManagedValue base,
-                                        CanType baseFormalType,
-                                        SILDeclRef accessor);
-  ArgumentSource prepareAccessorBaseArgForFormalAccess(SILLocation loc,
-                                                       ManagedValue base,
-                                                       CanType baseFormalType,
-                                                       SILDeclRef accessor);
+  ArgumentSource prepareBaseArg(SILLocation loc, ManagedValue base,
+                                CanType baseFormalType, SILDeclRef function);
+  ArgumentSource prepareBaseArgForFormalAccess(SILLocation loc,
+                                               ManagedValue base,
+                                               CanType baseFormalType,
+                                               SILDeclRef function);
 
   RValue emitGetAccessor(
       SILLocation loc, SILDeclRef getter, SubstitutionMap substitutions,

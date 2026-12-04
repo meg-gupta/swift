@@ -3871,8 +3871,8 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
                       ->getType()
                       ->getWithoutSpecifierType()
                       ->getCanonicalType();
-    ArgumentSource baseArg = prepareAccessorBaseArgForFormalAccess(
-      lookupExpr->getBase(), base, baseTy, addressorRef);
+    ArgumentSource baseArg = prepareBaseArgForFormalAccess(
+        lookupExpr->getBase(), base, baseTy, addressorRef);
     
     // Invoke the addressor to directly produce the address.
     return emitAddressorAccessor(lookupExpr,
@@ -7784,30 +7784,30 @@ emitSpecializedAccessorFunctionRef(SILGenFunction &SGF,
 
 namespace {
 
-/// A builder class that creates the base argument for accessors.
+/// A builder class that creates the base argument of a call, such as a call to
+/// an accessor.
 ///
 /// *NOTE* All cleanups created inside of this builder on base arguments must be
 /// formal access to ensure that we do not extend the lifetime of a guaranteed
-/// base after the accessor is evaluated.
-struct AccessorBaseArgPreparer final {
+/// base after the function is evaluated.
+struct BaseArgPreparer final {
   SILGenFunction &SGF;
   SILLocation loc;
   ManagedValue base;
   CanType baseFormalType;
-  SILDeclRef accessor;
+  SILDeclRef function;
   SILParameterInfo selfParam;
   SILType baseLoweredType;
 
-  AccessorBaseArgPreparer(SILGenFunction &SGF, SILLocation loc,
-                          ManagedValue base, CanType baseFormalType,
-                          SILDeclRef accessor);
+  BaseArgPreparer(SILGenFunction &SGF, SILLocation loc, ManagedValue base,
+                  CanType baseFormalType, SILDeclRef function);
   ArgumentSource prepare();
 
 private:
   /// Prepare our base if we have an address base.
-  ArgumentSource prepareAccessorAddressBaseArg();
+  ArgumentSource prepareAddressBaseArg();
   /// Prepare our base if we have an object base.
-  ArgumentSource prepareAccessorObjectBaseArg();
+  ArgumentSource prepareObjectBaseArg();
 
   /// Returns true if given an address base, we need to load the underlying
   /// address. Asserts if baseLoweredType is not an address.
@@ -7816,11 +7816,11 @@ private:
 
 } // end anonymous namespace
 
-bool AccessorBaseArgPreparer::shouldLoadBaseAddress() const {
+bool BaseArgPreparer::shouldLoadBaseAddress() const {
   assert(baseLoweredType.isAddress() &&
          "Should only call this helper method if the base is an address");
   switch (selfParam.getConvention()) {
-  // If the accessor wants the value 'inout', always pass the
+  // If the function wants the value 'inout', always pass the
   // address we were given.  This is semantically required.
   case ParameterConvention::Indirect_Inout:
   case ParameterConvention::Indirect_InoutAliasable:
@@ -7831,7 +7831,7 @@ bool AccessorBaseArgPreparer::shouldLoadBaseAddress() const {
   case ParameterConvention::Pack_Inout:
     llvm_unreachable("self parameter was a pack?");
 
-  // If the accessor wants the value 'in', we have to copy if the
+  // If the function wants the value 'in', we have to copy if the
   // base isn't a temporary.  We aren't allowed to pass aliased
   // memory to 'in', and we have pass at +1.
   case ParameterConvention::Indirect_In:
@@ -7844,7 +7844,7 @@ bool AccessorBaseArgPreparer::shouldLoadBaseAddress() const {
       || !SGF.silConv.useLoweredAddresses();
 
   case ParameterConvention::Indirect_In_Guaranteed: {
-    if (accessor.isBorrowAccessor()) {
+    if (function.isBorrowAccessor()) {
       return false;
     }
     // We can pass the memory we already have at +0. The memory referred to
@@ -7854,7 +7854,7 @@ bool AccessorBaseArgPreparer::shouldLoadBaseAddress() const {
       || !SGF.silConv.useLoweredAddresses();
   }
 
-  // If the accessor wants the value directly, we definitely have to
+  // If the function wants the value directly, we definitely have to
   // load.
   case ParameterConvention::Direct_Owned:
   case ParameterConvention::Direct_Unowned:
@@ -7864,7 +7864,7 @@ bool AccessorBaseArgPreparer::shouldLoadBaseAddress() const {
   llvm_unreachable("bad convention");
 }
 
-ArgumentSource AccessorBaseArgPreparer::prepareAccessorAddressBaseArg() {
+ArgumentSource BaseArgPreparer::prepareAddressBaseArg() {
   // If the base is currently an address, we may have to copy it.
   if (shouldLoadBaseAddress()) {
     if (selfParam.isConsumedInCaller() || base.getType().isAddressOnly(SGF.F)) {
@@ -7925,7 +7925,7 @@ ArgumentSource AccessorBaseArgPreparer::prepareAccessorAddressBaseArg() {
   return ArgumentSource(loc, RValue(SGF, {base}, baseFormalType));
 }
 
-ArgumentSource AccessorBaseArgPreparer::prepareAccessorObjectBaseArg() {
+ArgumentSource BaseArgPreparer::prepareObjectBaseArg() {
   // If the base is currently scalar, we may have to drop it in
   // memory or copy it.
   assert(!base.isLValue());
@@ -7962,20 +7962,18 @@ ArgumentSource AccessorBaseArgPreparer::prepareAccessorObjectBaseArg() {
   return ArgumentSource(loc, RValue(SGF, loc, baseFormalType, base));
 }
 
-AccessorBaseArgPreparer::AccessorBaseArgPreparer(SILGenFunction &SGF,
-                                                 SILLocation loc,
-                                                 ManagedValue base,
-                                                 CanType baseFormalType,
-                                                 SILDeclRef accessor)
+BaseArgPreparer::BaseArgPreparer(SILGenFunction &SGF, SILLocation loc,
+                                 ManagedValue base, CanType baseFormalType,
+                                 SILDeclRef function)
     : SGF(SGF), loc(loc), base(base), baseFormalType(baseFormalType),
-      accessor(accessor), selfParam(SGF.SGM.Types.getConstantSelfParameter(
-                              SGF.getTypeExpansionContext(), accessor)),
+      function(function), selfParam(SGF.SGM.Types.getConstantSelfParameter(
+                              SGF.getTypeExpansionContext(), function)),
       baseLoweredType(base.getType()) {
   assert(!base.isInContext());
   assert(!base.isLValue() || !base.hasCleanup());
 }
 
-ArgumentSource AccessorBaseArgPreparer::prepare() {
+ArgumentSource BaseArgPreparer::prepare() {
   // If the base is a boxed existential, we will open it later.
   if (baseLoweredType.getPreferredExistentialRepresentation() ==
       ExistentialRepresentation::Boxed) {
@@ -7985,18 +7983,16 @@ ArgumentSource AccessorBaseArgPreparer::prepare() {
   }
 
   if (baseLoweredType.isAddress())
-    return prepareAccessorAddressBaseArg();
+    return prepareAddressBaseArg();
 
   // At this point, we know we have an object.
   assert(baseLoweredType.isObject());
-  return prepareAccessorObjectBaseArg();
+  return prepareObjectBaseArg();
 }
 
-ArgumentSource SILGenFunction::prepareAccessorBaseArgForFormalAccess(
-                                                      SILLocation loc,
-                                                      ManagedValue base,
-                                                      CanType baseFormalType,
-                                                      SILDeclRef accessor) {
+ArgumentSource SILGenFunction::prepareBaseArgForFormalAccess(
+    SILLocation loc, ManagedValue base, CanType baseFormalType,
+    SILDeclRef function) {
   if (!base) {
     return ArgumentSource();
   }
@@ -8005,7 +8001,7 @@ ArgumentSource SILGenFunction::prepareAccessorBaseArgForFormalAccess(
   // If the base needs to be materialized, do so in
   // the outer formal evaluation scope, since an addressor or
   // other dependent value may want to point into the materialization.
-  auto &baseInfo = getConstantInfo(getTypeExpansionContext(), accessor);
+  auto &baseInfo = getConstantInfo(getTypeExpansionContext(), function);
 
   if (!baseInfo.FormalPattern.isForeign()) {
     auto baseFnTy = baseInfo.SILFnType;
@@ -8017,17 +8013,17 @@ ArgumentSource SILGenFunction::prepareAccessorBaseArgForFormalAccess(
     }
   }
 
-  return prepareAccessorBaseArg(loc, base, baseFormalType, accessor);
+  return prepareBaseArg(loc, base, baseFormalType, function);
 }
 
-ArgumentSource SILGenFunction::prepareAccessorBaseArg(SILLocation loc,
-                                                      ManagedValue base,
-                                                      CanType baseFormalType,
-                                                      SILDeclRef accessor) {
+ArgumentSource SILGenFunction::prepareBaseArg(SILLocation loc,
+                                              ManagedValue base,
+                                              CanType baseFormalType,
+                                              SILDeclRef function) {
   if (!base)
     return ArgumentSource();
 
-  AccessorBaseArgPreparer Preparer(*this, loc, base, baseFormalType, accessor);
+  BaseArgPreparer Preparer(*this, loc, base, baseFormalType, function);
   return Preparer.prepare();
 }
 
@@ -8141,13 +8137,12 @@ CanFunctionType SILGenFunction::prepareStorageType(ValueDecl *decl,
   return computeSubstitutedType(interfaceType);
 }
 
-PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
-                                                 CanFunctionType substFnType,
-                                                 AccessStrategy strategy,
-                                                 ArgumentList *argList) {
+PreparedArguments SILGenFunction::prepareArguments(SILLocation loc,
+                                                   CanFunctionType substFnType,
+                                                   ArgumentList *argList) {
   AbstractionPattern origFnType(substFnType);
 
-  // Prepare the unevaluated index expression.
+  // Prepare the unevaluated arguments.
   auto substParams = substFnType->getParams();
   PreparedArguments args(substParams, argList);
 
@@ -8156,9 +8151,9 @@ PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
   emitPseudoFunctionArguments(*this, loc, origFnType, substFnType,
                               argValues, std::move(args));
 
-  // Finally, prepare the evaluated index expression. We might be calling
-  // the getter and setter, and it is important to only evaluate the
-  // index expression once.
+  // Finally, prepare the evaluated arguments. We might be calling the
+  // getter and setter, and it is important to only evaluate the
+  // arguments once.
   PreparedArguments result(substParams);
 
   ArrayRef<ManagedValue> remainingArgs = argValues;
@@ -8949,9 +8944,7 @@ SILGenFunction::emitKeyPathOperands(SILLocation loc, ValueDecl *decl,
                      ClaimedParamsRef(fnType->getParameters()), argValues,
                      delayedArgs, ForeignInfo{});
 
-  auto prepared = prepareIndices(loc, substFnType,
-                                 // Strategy doesn't matter
-                                 AccessStrategy::getStorage(), argList);
+  auto prepared = prepareArguments(loc, substFnType, argList);
   emitter.emitPreparedArgs(std::move(prepared), origFnType, {}, 0);
 
   if (!delayedArgs.empty())

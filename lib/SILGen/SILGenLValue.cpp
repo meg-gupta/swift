@@ -1556,11 +1556,10 @@ namespace {
                                   && base.getType().isMoveOnly();
         
         if (shouldMoveDirectly) {
-          result.base = SGF.prepareAccessorBaseArg(loc, base, BaseFormalType, accessor);
+          result.base = SGF.prepareBaseArg(loc, base, BaseFormalType, accessor);
         } else {
-          result.base = SGF.prepareAccessorBaseArgForFormalAccess(loc, base,
-                                                                  BaseFormalType,
-                                                                  accessor);
+          result.base = SGF.prepareBaseArgForFormalAccess(
+              loc, base, BaseFormalType, accessor);
         }
       }
 
@@ -3338,7 +3337,7 @@ public:
     auto subscript = cast<SubscriptDecl>(e->getMember().getDecl());
 
     auto storageCanType = SGF.prepareStorageType(subscript, subs);
-    auto indices = SGF.prepareIndices(e, storageCanType, strategy, e->getArgs());
+    auto indices = SGF.prepareArguments(e, storageCanType, e->getArgs());
   
     lv.addMemberSubscriptComponent(SGF, e, subscript, subs,
                                    options, e->isSuper(), accessKind, strategy,
@@ -4280,7 +4279,7 @@ LValue SILGenLValue::visitDotSyntaxBaseIgnoredExpr(DotSyntaxBaseIgnoredExpr *e,
 /// an r-value (meaning that it can be borrowed only if that is not
 /// semantically detectable), or it acceptable to emit it as a borrowed
 /// storage reference?
-static bool shouldEmitSelfAsRValue(AccessorDecl *fn, CanType selfType,
+static bool shouldEmitSelfAsRValue(FuncDecl *fn, CanType selfType,
                                    bool forBorrowExpr) {
   if (fn->isStatic())
     return true;
@@ -4305,15 +4304,15 @@ static bool shouldEmitSelfAsRValue(AccessorDecl *fn, CanType selfType,
   llvm_unreachable("bad self-access kind");
 }
 
-static SGFAccessKind getBaseAccessKindForAccessor(SILGenModule &SGM,
-                                                  AccessorDecl *accessor,
+static SGFAccessKind getBaseAccessKindForFunction(SILGenModule &SGM,
+                                                  FuncDecl *fn,
                                                   CanType baseFormalType,
                                                   bool forBorrowExpr) {
-  if (accessor->isMutating())
+  if (fn->isMutating())
     return SGFAccessKind::ReadWrite;
 
-  auto declRef = SGM.getFuncDeclRef(accessor, ResilienceExpansion::Minimal);
-  if (shouldEmitSelfAsRValue(accessor, baseFormalType, forBorrowExpr)) {
+  auto declRef = SGM.getFuncDeclRef(fn, ResilienceExpansion::Minimal);
+  if (shouldEmitSelfAsRValue(fn, baseFormalType, forBorrowExpr)) {
     return SGM.isNonMutatingSelfIndirect(declRef)
                ? SGFAccessKind::OwnedAddressRead
                : SGFAccessKind::OwnedObjectRead;
@@ -4378,7 +4377,7 @@ static SGFAccessKind getBaseAccessKind(SILGenModule &SGM,
   case AccessStrategy::DispatchToAccessor:
   case AccessStrategy::DispatchToDistributedThunk: {
     auto accessor = member->getOpaqueAccessor(strategy.getAccessor());
-    return getBaseAccessKindForAccessor(SGM, accessor, baseFormalType,
+    return getBaseAccessKindForFunction(SGM, accessor, baseFormalType,
                                         forBorrowExpr);
   }
   }
@@ -4741,7 +4740,7 @@ LValue SILGenLValue::visitSubscriptExpr(SubscriptExpr *e,
 
   auto *argList = e->getArgs();
   auto storageCanType = SGF.prepareStorageType(decl, subs);
-  auto indices = SGF.prepareIndices(e, storageCanType, strategy, argList);
+  auto indices = SGF.prepareArguments(e, storageCanType, argList);
 
   lv.addMemberSubscriptComponent(SGF, e, decl, subs,
                                  options, e->isSuper(), accessKind, strategy,
@@ -5835,7 +5834,7 @@ static ArgumentSource emitBaseValueForAccessor(SILGenFunction &SGF,
   base = drillIntoComponent(SGF, loc, std::move(component), base,
                             TSanKind::None);
 
-  return SGF.prepareAccessorBaseArg(loc, base, baseFormalType, accessor);
+  return SGF.prepareBaseArg(loc, base, baseFormalType, accessor);
 }
 
 RValue SILGenFunction::emitLoadOfLValue(SILLocation loc, LValue &&src,
