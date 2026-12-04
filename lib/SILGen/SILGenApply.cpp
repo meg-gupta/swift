@@ -4358,15 +4358,25 @@ private:
       }
     }
 
-    LValue argLV = SGF.emitLValue(arg, emissionKind);
+    emitBorrowedOrConsumed(SGF.emitLValue(arg, emissionKind), arg,
+                           loweredSubstArgType, loweredSubstParamType,
+                           origParamType, claimedParams, /*isBorrowed*/ true);
+  }
 
+  /// Delay the borrow or consume of `argLV` until the formal-access phase of
+  /// the call.
+  void emitBorrowedOrConsumed(LValue &&argLV, SILLocation loc,
+                              SILType loweredSubstArgType,
+                              SILType loweredSubstParamType,
+                              AbstractionPattern origParamType,
+                              ClaimedParamsRef claimedParams, bool isBorrowed) {
     if (loweredSubstParamType.hasAbstractionDifference(Rep,
                                                        loweredSubstArgType)) {
       argLV.addSubstToOrigComponent(origParamType, loweredSubstParamType);
     }
 
-    DelayedArguments.emplace_back(std::move(argLV), arg, origParamType,
-                                  claimedParams);
+    DelayedArguments.emplace_back(std::move(argLV), loc, origParamType,
+                                  claimedParams, isBorrowed);
     Args.push_back(ManagedValue());
   }
 
@@ -4406,18 +4416,10 @@ private:
                     SILType loweredSubstParamType,
                     AbstractionPattern origParamType,
                     ClaimedParamsRef claimedParams) {
-    auto emissionKind = SGFAccessKind::OwnedAddressConsume;
-
-    LValue argLV = SGF.emitLValue(arg, emissionKind);
-
-    if (loweredSubstParamType.hasAbstractionDifference(Rep,
-                                                       loweredSubstArgType)) {
-      argLV.addSubstToOrigComponent(origParamType, loweredSubstParamType);
-    }
-
-    DelayedArguments.emplace_back(std::move(argLV), arg, origParamType,
-                                  claimedParams, false /*is borrowed*/);
-    Args.push_back(ManagedValue());
+    emitBorrowedOrConsumed(
+        SGF.emitLValue(arg, SGFAccessKind::OwnedAddressConsume), arg,
+        loweredSubstArgType, loweredSubstParamType, origParamType,
+        claimedParams, /*isBorrowed*/ false);
   }
 
   void
