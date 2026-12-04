@@ -824,6 +824,34 @@ static void copyBorrowedYieldsIntoTemporary(SILGenFunction &SGF,
   init->finishInitialization(SGF);
 }
 
+/// Project the single value a coroutine yielded.
+static ManagedValue projectYieldedValue(SILGenFunction &SGF, SILLocation loc,
+                                        ManagedValue value,
+                                        SGFAccessKind accessKind,
+                                        SILType rvalueType) {
+  // The value is already an address, or the access doesn't need one.
+  if (value.getType().isAddress() || !isReadAccessResultAddress(accessKind)) {
+    return value;
+  }
+
+  if (value.getOwnershipKind() == OwnershipKind::Guaranteed) {
+    SILValue alloc = SGF.emitTemporaryAllocation(loc, rvalueType);
+    if (alloc->getType().isMoveOnly()) {
+      alloc = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+          loc, alloc,
+          MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
+    }
+    return SGF.B.createFormalAccessStoreBorrow(loc, value, alloc);
+  }
+
+  auto temporary =
+      SGF.emitFormalAccessTemporary(loc, SGF.getTypeLowering(rvalueType));
+  temporary->copyOrInitValueInto(SGF, loc, value,
+                                 /*isInit*/ value.hasCleanup());
+  temporary->finishInitialization(SGF);
+  return temporary->getManagedAddress();
+}
+
 namespace {
   class RefElementComponent : public PhysicalPathComponent {
     VarDecl *Field;
@@ -2409,23 +2437,8 @@ namespace {
       // Use the yield value directly if it's the right type.
       if (!getOrigFormalType().isTuple()) {
         assert(yields.size() == 1);
-        auto value = yields[0];
-        if (value.getType().isAddress() ||
-            !isReadAccessResultAddress(getAccessKind()))
-          return value;
-
-        // If we have a guaranteed object and our read access result requires an
-        // address, store it using a store_borrow.
-        if (value.getType().isObject() &&
-            value.getOwnershipKind() == OwnershipKind::Guaranteed) {
-          SILValue alloc = SGF.emitTemporaryAllocation(loc, getTypeOfRValue());
-          if (alloc->getType().isMoveOnly())
-            alloc = SGF.B.createMarkUnresolvedNonCopyableValueInst(
-                loc, alloc,
-                MarkUnresolvedNonCopyableValueInst::CheckKind::
-                    NoConsumeOrAssign);
-          return SGF.B.createFormalAccessStoreBorrow(loc, value, alloc);
-        }
+        return projectYieldedValue(SGF, loc, yields[0], getAccessKind(),
+                                   getTypeOfRValue());
       }
 
       // Otherwise, we need to make a temporary.
