@@ -1169,6 +1169,14 @@ public:
 //                                CallEmission
 //===----------------------------------------------------------------------===//
 
+/// The arguments of a call, evaluated up to their formal accesses.
+struct EvaluatedArguments {
+  SmallVector<SmallVector<ManagedValue, 4>, 2> args;
+  SmallVector<DelayedArgument, 2> delayedArgs;
+  ApplyOptions options;
+  std::optional<SILLocation> loc;
+};
+
 /// Once the Callee and CallSites have been prepared by SILGenApply,
 /// generate SIL for a fully-formed call.
 ///
@@ -1186,6 +1194,13 @@ class CallEmission {
 
   std::optional<CallSite> selfArg;
   std::optional<CallSite> callSite;
+
+  /// What prepareCoroutine evaluated, for applyPreparedCoroutine to finish.
+  struct PreparedCoroutine {
+    CalleeTypeInfo calleeTypeInfo;
+    EvaluatedArguments arguments;
+  };
+  std::optional<PreparedCoroutine> preparedCoroutine;
 
   Callee callee;
   FormalEvaluationScope initialWritebackScope;
@@ -1268,6 +1283,14 @@ public:
 
   CleanupHandle applyCoroutine(SmallVectorImpl<ManagedValue> &yields);
 
+  /// Begin the formal accesses of the arguments that prepareCoroutine
+  /// evaluated, then begin the call.
+  CleanupHandle applyPreparedCoroutine(SmallVectorImpl<ManagedValue> &yields);
+
+  /// Evaluate the arguments of a coroutine call, but leave their formal
+  /// accesses for applyPreparedCoroutine.
+  void prepareCoroutine();
+
   ManagedValue applyBorrowMutateAccessor();
 
   RValue apply(SGFContext C = SGFContext()) {
@@ -1308,6 +1331,19 @@ private:
       ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
       const ForeignInfo &foreign, SmallVectorImpl<ManagedValue> &uncurriedArgs,
       std::optional<SILLocation> &uncurriedLoc);
+
+  /// The first half of emitArgumentsForNormalApply: evaluate the arguments,
+  /// up to their formal accesses.
+  EvaluatedArguments
+  evaluateArguments(AbstractionPattern origFormalType,
+                    CanSILFunctionType substFnType,
+                    ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
+                    const ForeignInfo &foreign);
+
+  /// The second half: begin the formal accesses and uncurry the arguments.
+  void finishArguments(EvaluatedArguments &evaluated,
+                       const ForeignInfo &foreign,
+                       SmallVectorImpl<ManagedValue> &uncurriedArgs);
 
   RValue
   applySpecializedEmitter(SpecializedEmitter &specializedEmitter, SGFContext C);
