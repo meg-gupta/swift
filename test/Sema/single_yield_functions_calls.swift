@@ -141,3 +141,66 @@ func testBetterMatch(_ m: BetterMatch) {
   let y: Int = m.pick(0)
   _ = y
 }
+
+struct Shelves {
+  var rows: [[String]] = [[]]
+  var total = 0
+  mutating func row(_ i: Int) -> yield inout [String] { yield &rows[i] }
+  mutating func count() -> yield inout Int { yield &total }
+  func peek() -> yield borrow Int { yield total }
+}
+
+func element(_ a: inout [Int], at i: Int) -> yield inout Int { yield &a[i] }
+func modifyInt(_ x: inout Int) {}
+
+// A call that yields `inout` is an l-value only when it's marked with `&`.
+func testInOutYields(_ s: inout Shelves, _ a: inout [Int], _ b: inout [Int]) {
+  // CHECK: (call_expr type="@lvalue Int" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
+  &element(&a, at: 0) = 42
+  &element(&a, at: 0) += 1
+  &s.count() -= 2
+  &s.row(0)[0] = "pear"
+  (&s.row(0)).append("kiwi")
+  &s.row(0).append("kiwi")
+  modifyInt(&element(&a, at: 0))
+  swap(&element(&a, at: 0), &element(&b, at: 1))
+  // CHECK: original_init=call_expr type="Int" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
+  let v = element(&a, at: 0)
+  show(s.count())
+  _ = v
+}
+
+struct Store {
+  var shelves = Shelves()
+  mutating func shelf() -> yield inout Shelves { yield &shelves }
+}
+
+// `&` marks every call in its operand, so both calls are l-values.
+func testInOutYieldChain(_ store: inout Store) {
+  // CHECK: (call_expr type="@lvalue Shelves" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
+  &store.shelf().count() = 1
+}
+
+func testInOutYieldsWithoutAmpersand(_ s: inout Shelves, _ a: inout [Int], _ x: inout Int) {
+  element(&a, at: 0) = 42 // expected-error {{expression is not assignable: 'element' returns immutable value}}
+  element(&a, at: 0) += 1 // expected-error {{left side of mutating operator isn't mutable: 'element' returns immutable value}}
+  s.row(0).append("kiwi") // expected-error {{cannot use mutating member on immutable value: function call returns immutable value}}
+  modifyInt(element(&a, at: 0)) // expected-error {{cannot pass immutable value as inout argument: 'element' returns immutable value}}
+  &s.peek() = 1 // expected-error {{expression is not assignable: function call returns immutable value}}
+  &x = 1 // expected-error {{'&' may only be used to pass an argument to inout parameter}}
+}
+
+// `&` on a read is diagnosed in an argument, as for storage. Elsewhere it's
+// dropped, and the marked call is an l-value that's loaded.
+func testInOutYieldsReadWithAmpersand(_ s: inout Shelves, _ a: inout [Int]) -> Int {
+  show(&element(&a, at: 0)) // expected-error {{'&' used with non-inout argument of type 'Int'}}
+  // FIXME: Diagnose these, as for `&` on storage.
+  let v = &element(&a, at: 0)
+  _ = &element(&a, at: 0)
+  let w = &element(&a, at: 0) + 1
+  let n = &s.row(0).count
+  _ = (v, w, n)
+  // CHECK: (load_expr implicit type="Int" location={{.*}}single_yield_functions_calls.swift:[[@LINE+2]]:{{[0-9]+}}
+  // CHECK-NEXT: (call_expr type="@lvalue Int" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
+  return &s.count()
+}

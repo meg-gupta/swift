@@ -2842,9 +2842,13 @@ namespace {
       }
 
       // The result type is a fresh type variable.
+      unsigned resultOptions = TVO_CanBindToNoEscape;
+      if (expr->maybeLValue()) {
+        resultOptions |= TVO_CanBindToLValue;
+      }
       Type resultType = CS.createTypeVariable(
           CS.getConstraintLocator(expr, ConstraintLocator::FunctionResult),
-          TVO_CanBindToNoEscape);
+          resultOptions);
 
       // A direct call to a ClosureExpr makes it noescape.
       FunctionType::ExtInfo extInfo;
