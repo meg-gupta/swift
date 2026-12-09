@@ -331,6 +331,30 @@ enum class MemberChainKind {
 };
 } // end anonymous namespace
 
+/// The call at the root of the l-value \p expr, such as `f(&x)` in
+/// `f(&x).member[i]`, or \c nullptr if the root isn't a call.
+static ApplyExpr *getRootCallOfLValue(Expr *expr) {
+  while (true) {
+    expr = expr->getSemanticsProvidingExpr();
+    if (auto *call = dyn_cast<ApplyExpr>(expr)) {
+      return call;
+    }
+    if (auto *UDE = dyn_cast<UnresolvedDotExpr>(expr)) {
+      expr = UDE->getBase();
+    } else if (auto *SE = dyn_cast<SubscriptExpr>(expr)) {
+      expr = SE->getBase();
+    } else if (auto *FVE = dyn_cast<ForceValueExpr>(expr)) {
+      expr = FVE->getSubExpr();
+    } else if (auto *BOE = dyn_cast<BindOptionalExpr>(expr)) {
+      expr = BOE->getSubExpr();
+    } else if (auto *OEE = dyn_cast<OptionalEvaluationExpr>(expr)) {
+      expr = OEE->getSubExpr();
+    } else {
+      return nullptr;
+    }
+  }
+}
+
 /// Find the next element in a chain of members. If this expression is (or
 /// could be) the base of such a chain, this will return \c nullptr.
 static Expr *getMemberChainSubExpr(Expr *expr, MemberChainKind kind) {
@@ -1442,6 +1466,24 @@ public:
       if (expr->isImplicit())
         return finish(true, expr);
 
+      // A call at the root of the operand is an l-value if it calls a
+      // single-yield function that yields `inout`.
+      auto *rootCall =
+          getRootCallOfLValue(cast<InOutExpr>(expr)->getSubExpr());
+      if (rootCall) {
+        rootCall->setMarkedInOut();
+      }
+
+      // Replace a `&` that only marks the call with its operand. As for a
+      // folded sequence, walk the operand here.
+      auto dropMarkingInOut = [&]() -> PreWalkResult<Expr *> {
+        auto *operand = cast<InOutExpr>(expr)->getSubExpr()->walk(*this);
+        if (!operand) {
+          return Action::Stop();
+        }
+        return Action::SkipNode(operand);
+      };
+
       ArrayRef<Expr *> parents = ExprStack;
       auto takeNextParent = [&]() -> Expr * {
         if (parents.empty())
@@ -1470,6 +1512,14 @@ public:
 
         if (isa<ApplyExpr>(parent) || isa<UnresolvedMemberExpr>(parent) ||
             isa<MacroExpansionExpr>(parent) || inoutSubscriptArg) {
+          // An operator takes its `inout` operands without `&`, so as in
+          // `&f(&x) += 1`, the `&` only marks the call.
+          if (rootCall && (isa<BinaryExpr>(parent) ||
+                           isa<PrefixUnaryExpr>(parent) ||
+                           isa<PostfixUnaryExpr>(parent))) {
+            return dropMarkingInOut();
+          }
+
           // If outermost paren is associated with a call or
           // a member reference, it might be valid to have `&`
           // before all of the parens.
@@ -1494,6 +1544,12 @@ public:
         if (accessor->isMutateAccessor()) {
           return finish(true, expr);
         }
+      }
+
+      // Outside of an argument, as in `&f(&x) = y` or `(&f(&x)).mutate()`,
+      // the `&` only marks the call.
+      if (rootCall) {
+        return dropMarkingInOut();
       }
 
       diags.diagnose(expr->getStartLoc(), diag::extraneous_address_of);

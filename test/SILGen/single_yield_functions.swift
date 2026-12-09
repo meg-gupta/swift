@@ -739,3 +739,49 @@ func vTempArg() { vBorrowNC(vPassBorrowNC(vMakeNCValue()), vOther()) }
 // CHECK:       bb2:
 // CHECK-LABEL: } // end sil function '$s2sy10vYieldTempyAA6VKlassCXyyF'
 func vYieldTemp() -> yield borrow VKlass { yield vMakeK() }
+
+// A call marked with `&` is an l-value, accessed while the coroutine is
+// suspended.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy12vSigilAssignyySizF : $@convention(thin) (@inout Int) -> () {
+// CHECK:         [[ONE:%.*]] = apply {{%.*}}({{%.*}}, {{%.*}}) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+// CHECK-NEXT:    [[ACCESS:%.*]] = begin_access [modify] [unknown] %0
+// CHECK-NEXT:    // function_ref vPassInout(_:)
+// CHECK-NEXT:    [[FN:%.*]] = function_ref @$s2sy10vPassInoutyySizXySizF :
+// CHECK-NEXT:    ([[YIELD:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[FN]]([[ACCESS]])
+// CHECK-NEXT:    assign [[ONE]] to [[YIELD]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK-LABEL: } // end sil function '$s2sy12vSigilAssignyySizF'
+func vSigilAssign(_ x: inout Int) { &vPassInout(&x) = 1 }
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy14vSigilCompoundyyAA6VStoreVzF : $@convention(thin) (@inout VStore) -> () {
+// CHECK:         ([[YIELD:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply {{%.*}}({{%.*}}) : $@yield_once_2 @convention(method) (@inout VStore) -> @yields @inout Int
+// CHECK-NEXT:    // function_ref static Int.+= infix(_:_:)
+// CHECK-NEXT:    [[OP:%.*]] = function_ref @$sSi2peoiyySiz_SitFZ :
+// CHECK-NEXT:    apply [[OP]]([[YIELD]], {{%.*}}, {{%.*}})
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-LABEL: } // end sil function '$s2sy14vSigilCompoundyyAA6VStoreVzF'
+func vSigilCompound(_ s: inout VStore) { &s.inoutN() += 1 }
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy14vSigilArgumentyyAA6VStoreVzF : $@convention(thin) (@inout VStore) -> () {
+// CHECK:         [[OTHER:%.*]] = apply {{%.*}}() : $@convention(thin) () -> Int
+// CHECK-NEXT:    [[ACCESS:%.*]] = begin_access [modify] [unknown] %0
+// CHECK-NEXT:    // function_ref VStore.inoutN(_:)
+// CHECK-NEXT:    [[FN:%.*]] = function_ref @$s2sy6VStoreV6inoutNySizXyyF :
+// CHECK-NEXT:    ([[YIELD:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[FN]]([[ACCESS]])
+// CHECK-NEXT:    // function_ref vInout(_:_:)
+// CHECK-NEXT:    [[VINOUT:%.*]] = function_ref @$s2sy6vInoutyySiz_SitF :
+// CHECK-NEXT:    apply [[VINOUT]]([[YIELD]], [[OTHER]])
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK-LABEL: } // end sil function '$s2sy14vSigilArgumentyyAA6VStoreVzF'
+func vSigilArgument(_ s: inout VStore) { vInout(&s.inoutN(), vOther()) }
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy20vSigilMutatingMethodyySizF : $@convention(thin) (@inout Int) -> () {
+// CHECK:         ([[YIELD:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply {{%.*}}({{%.*}}) : $@yield_once_2 @convention(thin) (@inout Int) -> @yields @inout Int
+// CHECK-NEXT:    // function_ref SignedNumeric.negate()
+// CHECK-NEXT:    [[NEGATE:%.*]] = function_ref @$ss13SignedNumericPsE6negateyyF :
+// CHECK-NEXT:    apply [[NEGATE]]<Int>([[YIELD]])
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-LABEL: } // end sil function '$s2sy20vSigilMutatingMethodyySizF'
+func vSigilMutatingMethod(_ x: inout Int) { (&vPassInout(&x)).negate() }

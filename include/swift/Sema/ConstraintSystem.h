@@ -4359,6 +4359,11 @@ bool isArgumentOfReferenceEqualityOperator(ConstraintLocator *locator);
 /// pattern-matching operator `~=`
 bool isPatternMatchingOperator(ASTNode node);
 
+/// The type of a call to the single-yield function \p fnType whose result is
+/// \p resultType: the yielded type, as an l-value if the function yields
+/// `inout` and the call is marked with `&` so that its result can be one.
+Type getSingleYieldCallType(AnyFunctionType *fnType, Type resultType);
+
 /// Determine whether the given AST node is a reference to a
 /// "standard" comparison operator such as "==", "!=", ">" etc.
 bool isStandardComparisonOperator(ASTNode node);

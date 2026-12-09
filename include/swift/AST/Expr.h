@@ -347,12 +347,13 @@ protected:
     NumCaptures : 32
   );
 
-  SWIFT_INLINE_BITFIELD(ApplyExpr, Expr, 1+1+1+1+1,
+  SWIFT_INLINE_BITFIELD(ApplyExpr, Expr, 1+1+1+1+1+1,
     ThrowsIsSet : 1,
     ImplicitlyAsync : 1,
     ImplicitlyThrows : 1,
     NoAsync : 1,
-    ShouldApplyDistributedThunk : 1
+    ShouldApplyDistributedThunk : 1,
+    MarkedInOut : 1
   );
 
   SWIFT_INLINE_BITFIELD_EMPTY(CallExpr, ApplyExpr);
@@ -5024,6 +5025,7 @@ protected:
     Bits.ApplyExpr.ImplicitlyThrows = false;
     Bits.ApplyExpr.NoAsync = false;
     Bits.ApplyExpr.ShouldApplyDistributedThunk = false;
+    Bits.ApplyExpr.MarkedInOut = false;
   }
 
 public:
@@ -5140,6 +5142,12 @@ public:
   void setShouldApplyDistributedThunk(bool flag) {
     Bits.ApplyExpr.ShouldApplyDistributedThunk = flag;
   }
+
+  /// Whether this call is the root of the operand of a `&`, as in
+  /// `&f(&x) = y` or `modify(&f(&x).member)`. Only such a call to a
+  /// single-yield function that yields `inout` is an l-value.
+  bool isMarkedInOut() const { return Bits.ApplyExpr.MarkedInOut; }
+  void setMarkedInOut() { Bits.ApplyExpr.MarkedInOut = true; }
 
   ValueDecl *getCalledValue(bool skipFunctionConversions = false) const;
 

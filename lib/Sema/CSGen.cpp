@@ -2841,10 +2841,16 @@ namespace {
           return resultOfTypeOperation(typeOperation, expr->getArgs());
       }
 
-      // The result type is a fresh type variable.
+      // The result type is a fresh type variable. Like a reference to storage,
+      // a call marked with `&` can be an l-value, if it calls a single-yield
+      // function that yields `inout`.
+      unsigned resultOptions = TVO_CanBindToNoEscape;
+      if (expr->isMarkedInOut()) {
+        resultOptions |= TVO_CanBindToLValue;
+      }
       Type resultType = CS.createTypeVariable(
           CS.getConstraintLocator(expr, ConstraintLocator::FunctionResult),
-          TVO_CanBindToNoEscape);
+          resultOptions);
 
       // A direct call to a ClosureExpr makes it noescape.
       FunctionType::ExtInfo extInfo;
