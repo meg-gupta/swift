@@ -2841,10 +2841,12 @@ namespace {
           return resultOfTypeOperation(typeOperation, expr->getArgs());
       }
 
-      // The result type is a fresh type variable.
+      // The result type is a fresh type variable. It can bind to an lvalue
+      // until disjunction pruning finds that no remaining callee yields
+      // `inout`.
       Type resultType = CS.createTypeVariable(
           CS.getConstraintLocator(expr, ConstraintLocator::FunctionResult),
-          TVO_CanBindToNoEscape);
+          TVO_CanBindToLValue | TVO_CanBindToNoEscape);
 
       // A direct call to a ClosureExpr makes it noescape.
       FunctionType::ExtInfo extInfo;
