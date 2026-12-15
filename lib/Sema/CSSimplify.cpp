@@ -14895,6 +14895,9 @@ ConstraintSystem::simplifyLValueObjectConstraint(
     return SolutionKind::Unsolved;
   };
 
+  if (lvalueTy->isTypeVariableOrMember())
+    return formUnsolved();
+
   if (lvalueTy->is<HoleType>()) {
     if (!shouldAttemptFixes())
       return SolutionKind::Error;
@@ -14914,9 +14917,6 @@ ConstraintSystem::simplifyLValueObjectConstraint(
 
     lvalueTy = LValueType::get(lvalueTy);
   }
-
-  if (lvalueTy->isTypeVariableOrMember())
-    return formUnsolved();
 
   // TODO: This operation deserves its own locator just like OptionalObject.
   addConstraint(ConstraintKind::Equal,
