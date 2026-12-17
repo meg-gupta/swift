@@ -77,7 +77,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
   case valueToAddress(ValueToAddressInst)
   
   /// An indirect result of a `begin_apply`.
-  case yield(MultipleValueInstructionResult)
+  case yield(Value)
 
   /// store_borrow is never the base of a formal access, but calling Value.enclosingScope on an arbitrary address will
   /// return it as the accessBase. A store_borrow always stores into an alloc_stack, but it is handled separately
@@ -113,6 +113,13 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     case let mvr as MultipleValueInstructionResult:
       if mvr.parentInstruction is BeginApplyInst && baseAddress.type.isAddress {
         self = .yield(mvr)
+      } else {
+        self = .unidentified
+      }
+    case let arg as Argument:
+      if let tryBeginApply = arg.coroutineApplySite as? TryBeginApplyInst,
+         arg.index < tryBeginApply.yieldedValues.count {
+        self = .yield(arg)
       } else {
         self = .unidentified
       }
@@ -166,6 +173,33 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .pointer(let p):    return "pointer - \(p)"
       case .borrowMutateAccessor(let apply): return "borrowMutateAccessor - \(apply)"
       case .index(let ia):     return "index - \(ia)"
+    }
+  }
+
+  // Hashable cannot be synthesized because `yield` holds a `Value`. Each case with an address has a different kind of
+  // address, so the address identifies the case.
+  public static func ==(lhs: AccessBase, rhs: AccessBase) -> Bool {
+    switch (lhs, rhs) {
+    case (.global(let global1), .global(let global2)):
+      return global1 == global2
+    case (.unidentified, .unidentified):
+      return true
+    default:
+      if let address1 = lhs.address, let address2 = rhs.address {
+        return address1 == address2
+      }
+      return false
+    }
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    switch self {
+    case .global(let global):
+      hasher.combine(global)
+    case .unidentified:
+      break
+    default:
+      hasher.combine(address!.hashable)
     }
   }
 

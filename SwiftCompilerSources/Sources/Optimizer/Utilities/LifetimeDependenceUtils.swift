@@ -488,9 +488,9 @@ extension LifetimeDependence.Scope {
     }
   }
 
-  private init(yield result: MultipleValueInstructionResult) {
+  private init(yield result: Value) {
     // Consider an @in yield an .initialized scope because we must find the destroys.
-    let apply = result.parentInstruction as! FullApplySite
+    let apply = result.coroutineApplySite!
     if apply.convention(of: result).isIndirectIn {
       self = .initialized(.yield(result))
       return
@@ -1653,7 +1653,7 @@ extension LifetimeDependenceUseDefAddressWalker {
       return walkUp(newLifetime: vta.operand.value)
     case let .yield(yieldedAddress):
       // Ignore access scopes for @in or @in_guaranteed yields when all scopes are reads.
-      let apply = yieldedAddress.definingInstruction as! FullApplySite
+      let apply = yieldedAddress.coroutineApplySite!
       if apply.convention(of: yieldedAddress).isIndirectIn && access.isOnlyReadAccess {
         return addressIntroducer(yieldedAddress, access: access)
       }

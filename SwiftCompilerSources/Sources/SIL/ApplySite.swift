@@ -348,10 +348,10 @@ extension ApplySite {
     YieldConventions(convention: functionConvention)
   }
 
-  public func convention(of yield: MultipleValueInstructionResult)
+  public func convention(of yield: Value)
     -> ArgumentConvention {
-    assert(yield.definingInstruction == self)
-    return yieldConventions[yield.index]
+    assert(yield.coroutineApplySite == self)
+    return yieldConventions[(yield as? MultipleValueInstructionResult)?.index ?? (yield as! Argument).index]
   }
 
   /// Converts an argument index of a callee to the corresponding apply operand.
