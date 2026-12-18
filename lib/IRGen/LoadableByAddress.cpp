@@ -2863,6 +2863,32 @@ getOperandTypeWithCastIfNecessary(SILInstruction *containingInstr, SILValue op,
   return op;
 }
 
+/// Replace a yielded value of a rewritten coroutine apply.
+static void replaceYieldedValue(SILBuilder &builder, SILLocation loc,
+                                SILValue oldValue, SILValue newValue,
+                                SILYieldInfo oldYield) {
+  // For now, just replace the value with an immediate load if the
+  // old value was direct and the new value is indirect. Note the
+  // type may change while staying direct, e.g. a yielded closure
+  // type whose signature was rewritten from direct to indirect
+  // but the closure value stays direct.
+  if (!oldValue->getType().isAddress() && newValue->getType().isAddress()) {
+    auto &F = builder.getFunction();
+    LoadOwnershipQualifier ownership;
+    if (!F.hasOwnership()) {
+      ownership = LoadOwnershipQualifier::Unqualified;
+    } else if (newValue->getType().isTrivial(F)) {
+      ownership = LoadOwnershipQualifier::Trivial;
+    } else {
+      assert(oldYield.isConsumedInCaller() &&
+             "borrowed yields not yet supported here");
+      ownership = LoadOwnershipQualifier::Take;
+    }
+    newValue = builder.createLoad(loc, newValue, ownership);
+  }
+  oldValue->replaceAllUsesWith(newValue);
+}
+
 void LoadableByAddress::recreateSingleApply(
     SILInstruction *applyInst, SmallVectorImpl<SILInstruction *> &Delete) {
   auto *F = applyInst->getFunction();
@@ -2970,29 +2996,9 @@ void LoadableByAddress::recreateSingleApply(
            newYields.size() == newYieldedValues.size());
     (void)newYields;
     for (auto i : indices(oldYields)) {
-      SILValue oldValue = oldYieldedValues[i];
-      SILValue newValue = newYieldedValues[i];
-
-      // For now, just replace the value with an immediate load if the
-      // old value was direct and the new value is indirect. Note the
-      // type may change while staying direct, e.g. a yielded closure
-      // type whose signature was rewritten from direct to indirect
-      // but the closure value stays direct.
-      if (!oldValue->getType().isAddress() && newValue->getType().isAddress()) {
-        LoadOwnershipQualifier ownership;
-        if (!F->hasOwnership()) {
-          ownership = LoadOwnershipQualifier::Unqualified;
-        } else if (newValue->getType().isTrivial(*F)) {
-          ownership = LoadOwnershipQualifier::Trivial;
-        } else {
-          assert(oldYields[i].isConsumedInCaller() &&
-                 "borrowed yields not yet supported here");
-          ownership = LoadOwnershipQualifier::Take;
-        }
-        newValue = applyBuilder.createLoad(applyInst->getLoc(), newValue,
-                                           ownership);
-      }
-      oldValue->replaceAllUsesWith(newValue);
+      replaceYieldedValue(applyBuilder, applyInst->getLoc(),
+                          oldYieldedValues[i], newYieldedValues[i],
+                          oldYields[i]);
     }
     break;
   }
