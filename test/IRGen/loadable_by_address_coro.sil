@@ -58,3 +58,49 @@ entry(%x : $X):
   %retval = tuple ()
   return %retval : $()
 }
+
+sil @use_x : $@convention(thin) (@guaranteed X) -> ()
+
+sil @throwing_yield_x : $@convention(thin) @yield_once_2 (@owned X) -> (@yields X, @error any Error) {
+entry(%x : $X):
+  yield %x : $X, resume bb1, unwind bb2
+
+bb1:
+  %void = tuple ()
+  return %void : $()
+
+bb2:
+  unwind
+}
+
+// A large argument and a large yield become indirect.
+// CHECK-LABEL: sil @try_begin_apply_x_yielder : $@convention(thin) (@in X) -> @error any Error {
+// CHECK:       bb0([[X:%.*]] : $*X):
+// CHECK-NEXT:    [[TEMP:%.*]] = alloc_stack $X
+// CHECK-NEXT:    // function_ref throwing_yield_x
+// CHECK-NEXT:    [[FN:%.*]] = function_ref @throwing_yield_x : $@yield_once_2 @convention(thin) (@in X) -> (@yields @in_guaranteed X, @error any Error)
+// CHECK-NEXT:    try_begin_apply [[FN]]([[X]]) : {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+// CHECK:       [[NORMAL]]([[YIELD:%.*]] : $*X, [[TOKEN:%.*]] : $Builtin.SILToken, [[ALLOCATION:%.*]] : $*Builtin.SILToken):
+// CHECK-NEXT:    copy_addr [take] [[YIELD]] to [init] [[TEMP]]
+// CHECK:         end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOCATION]]
+// CHECK:       [[ERROR]]([[E:%.*]] : $any Error):
+// CHECK-NEXT:    dealloc_stack [[TEMP]]
+// CHECK-NEXT:    throw [[E]]
+// CHECK-LABEL: } // end sil function 'try_begin_apply_x_yielder'
+sil @try_begin_apply_x_yielder : $@convention(thin) (@owned X) -> @error any Error {
+entry(%x : $X):
+  %fn = function_ref @throwing_yield_x : $@convention(thin) @yield_once_2 (@owned X) -> (@yields X, @error any Error)
+  try_begin_apply %fn(%x) : $@convention(thin) @yield_once_2 (@owned X) -> (@yields X, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $X, %token : $Builtin.SILToken, %allocation : $*Builtin.SILToken):
+  %use = function_ref @use_x : $@convention(thin) (@guaranteed X) -> ()
+  %u = apply %use(%yield) : $@convention(thin) (@guaranteed X) -> ()
+  end_apply %token as $()
+  dealloc_stack %allocation : $*Builtin.SILToken
+  %retval = tuple ()
+  return %retval : $()
+
+bb2(%error : $any Error):
+  throw %error : $any Error
+}
