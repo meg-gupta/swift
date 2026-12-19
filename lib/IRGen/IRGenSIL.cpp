@@ -4447,14 +4447,7 @@ void IRGenSILFunction::visitFullApplySite(FullApplySite site) {
     auto &normalDest = getLoweredBB(tryApplyInst->getNormalBB());
     auto &errorDest = getLoweredBB(tryApplyInst->getErrorBB());
 
-    // Zero the error slot to maintain the invariant that it always
-    // contains null.  This will frequently become a dead store.
     auto nullError = llvm::Constant::getNullValue(errorValue->getType());
-    if (!tryApplyInst->getErrorBB()->getSinglePredecessorBlock()) {
-      // Only do that here if we can't move the store to the error block.
-      // See below.
-      Builder.CreateStore(nullError, calleeErrorSlot);
-    }
     auto hasTypedDirectError =
         substConv.isTypedError() && !substConv.hasIndirectSILErrorResults();
     llvm::BasicBlock *typedErrorLoadBB = nullptr;
@@ -4559,14 +4552,14 @@ void IRGenSILFunction::visitFullApplySite(FullApplySite site) {
       Builder.CreateBr(errorDest.bb);
     }
 
-    if (tryApplyInst->getErrorBB()->getSinglePredecessorBlock()) {
-      // Zeroing out the error slot only in the error block increases the chance
-      // that it will become a dead store.
-      auto origBB = Builder.GetInsertBlock();
-      Builder.SetInsertPoint(errorDest.bb);
-      Builder.CreateStore(nullError, calleeErrorSlot);
-      Builder.SetInsertPoint(origBB);
-    }
+    ASSERT(tryApplyInst->getErrorBB()->getSinglePredecessorBlock());
+    // Zero the error slot to maintain the invariant that it always contains
+    // null. Zeroing it only in the error block increases the chance that it
+    // will become a dead store.
+    auto origBB = Builder.GetInsertBlock();
+    Builder.SetInsertPoint(errorDest.bb);
+    Builder.CreateStore(nullError, calleeErrorSlot);
+    Builder.SetInsertPoint(origBB);
   }
 }
 
